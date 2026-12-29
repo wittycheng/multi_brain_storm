@@ -13,7 +13,7 @@ Keep a short Markdown reference for a room, following the idea of [AGENTS.md](ht
 /memory
 ```
 
-To pin a particular reply, read its message number in the transcript. For example, `/remember evidence #3` copies message 3 with its author and source number. MBS rejects failed or interrupted replies. It flattens a pinned reply to one line. Check the text before pinning it. If a reply includes speculation or code, write a short note in your own words instead.
+To pin a particular reply, read its message number in the transcript. For example, `/remember evidence #3` copies message 3 with its author and source number. The file and `/memory` retain the display alias, for example `(Einstein #3)`. In the prompt MBS renders that citation as `(Agent-A #3)` using the author at the time of the reply. Names in the reply itself remain unchanged. MBS rejects failed or interrupted replies. It flattens a pinned reply to one line. Check the text before pinning it. If a reply includes speculation or code, write a short note in your own words instead.
 
 The categories are `rule`, `decision`, `rejected`, `evidence`, `question` and `note`. Unlabelled text becomes a note. Only explicit changes persist. MBS makes no extra model calls to choose memories.
 

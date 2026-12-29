@@ -56,16 +56,17 @@ pub fn build_incremental_prompt(
 
     if !member.introduced {
         let cwd = member.worker.as_ref().map_or(&room.cwd, |w| &w.cwd);
+        let name = room.agent_name(&member.alias, room.next_seq);
         let peers: Vec<String> = room
             .members
             .iter()
             .filter(|m| m.alias != member.alias)
-            .map(|m| m.alias.clone())
+            .map(|m| room.agent_name(&m.alias, room.next_seq))
             .collect();
         let peer_desc = if peers.is_empty() {
-            "You".to_string()
+            "the user".to_string()
         } else {
-            format!("You, {}", peers.join(", "))
+            format!("the user and {}", peers.join(", "))
         };
         let mode_note = match eff_perm {
             PermissionMode::ReadOnly => {
@@ -81,18 +82,18 @@ pub fn build_incremental_prompt(
         if member.attached_existing {
             parts.push(format!(
                 "[Joining a collaborative discussion in {} as '{}' alongside {}. {} Your prior context in this session is preserved.]",
-                cwd, member.alias, peer_desc, mode_note
+                cwd, name, peer_desc, mode_note
             ));
         } else {
             parts.push(format!(
                 "[Collaborative discussion in {} as '{}' alongside {}. {} Respond concisely and directly.]",
-                cwd, member.alias, peer_desc, mode_note
+                cwd, name, peer_desc, mode_note
             ));
         }
     }
 
     for msg in &unread {
-        parts.push(format!("[{}]: {}", msg.sender, msg.text.trim()));
+        parts.push(format!("[{}]: {}", room.prompt_sender(msg), msg.text.trim()));
     }
 
     match ctx {
@@ -187,6 +188,18 @@ mod tests {
     use crate::model::MessageTarget;
 
     #[test]
+    fn labels_continue_past_z_and_never_use_model_names() {
+        let members = (0..28)
+            .map(|n| Member::new(format!("reviewer-{n}"), ProviderKind::Codex))
+            .collect();
+        let room = Room::new("/tmp".into(), members, PermissionMode::ReadOnly);
+        assert_eq!(room.agent_name("reviewer-25", 1), "Agent-Z");
+        assert_eq!(room.agent_name("reviewer-26", 1), "Agent-AA");
+        assert_eq!(room.agent_name("reviewer-27", 1), "Agent-AB");
+        assert_eq!(room.agent_name("unknown", 1), "Agent");
+    }
+
+    #[test]
     fn incremental_sync_handles_parallel_turns_without_missing_peer_replies() {
         let mut room = Room::new(
             "/tmp/proj".into(),
@@ -251,12 +264,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(c_next, vec![s3]);
-        assert!(c_prompt.contains("[agy]: I prefer B"));
+        assert!(c_prompt.contains("[Agent-B]: I prefer B"));
         assert!(c_prompt.contains("[CONVERGED]"));
-        assert!(!c_prompt.contains("[codex]: I prefer A"));
+        assert!(!c_prompt.contains("[Agent-A]: I prefer A"));
 
         assert_eq!(a_next, vec![s2]);
-        assert!(a_prompt.contains("[codex]: I prefer A"));
-        assert!(!a_prompt.contains("[agy]: I prefer B"));
+        assert!(a_prompt.contains("[Agent-A]: I prefer A"));
+        assert!(!a_prompt.contains("[Agent-B]: I prefer B"));
     }
 }

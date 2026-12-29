@@ -123,7 +123,7 @@ impl Live {
                     "alias already used; provide a different alias"
                 );
                 app.status_notice = Some(format!("Added {}", m.label()));
-                app.room.members.push(m);
+                app.room.add_member(m);
             }
             "/attach" | "/a" => {
                 ensure!(
@@ -177,6 +177,11 @@ impl Live {
         }
         self.updates.send_replace(());
         app.store.save(&app.room)?;
+        if matches!(cmd, "/sessions" | "/s") {
+            if let Some((_, note)) = app.system_notes.last() {
+                return Ok(note.clone());
+            }
+        }
         Ok(app
             .stop_hint()
             .or(app.status_notice.as_deref())
@@ -336,7 +341,7 @@ impl Hub {
                     room.member(&m.alias).is_none(),
                     "duplicate alias; use alias=provider@worker"
                 );
-                room.members.push(m);
+                room.add_member(m);
             }
             room
         } else {

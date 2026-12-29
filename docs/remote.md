@@ -53,7 +53,7 @@ mbs connect my-host --new --agents codex,review=agy@mac
 Each member has the form `[alias=]provider[@worker]`. For two Codex sessions you could use `server=codex,laptop=codex@mac`. The worker name and canonical directory are saved with the member. Keep names unique and stable. An offline worker, a changed directory or a permission mismatch fails the turn. The server never runs that turn locally as a fallback.
 
 - Use `@review` to select the laptop agent. To add it to an existing idle room, use `/add agy@mac review`.
-- `/sessions` shows resume commands. Before the first turn, `/attach review SESSION_ID` binds an existing native session on that worker. Avoid concurrent writers to one native session.
+- `/sessions` shows the mapping from display aliases to anonymous names and the native resume commands. You can also run `mbs remote --host my-host send "$room" /sessions`. Before the first turn, `/attach review SESSION_ID` binds an existing native session on that worker. Avoid concurrent writers to one native session.
 - Code, files and Git state stay on their respective machines. Synchronize checkouts separately if both agents need to inspect the same revision.
 - Workers support Codex, Agy and Claude. ACP commands run on the server. Worker permission defaults to `ro`. To allow workspace edits, explicitly start the worker with `--max-perm workspace` and select that permission for the relevant turn. `/exec` normally requests workspace access. Use `/exec review ro Inspect the change` for a read-only worker.
 - The cap limits which native CLI permission mode mbs requests. Actual isolation depends on the CLI and its environment. Only connect workers to your own trusted server. Anyone with control of that account can send prompts and operate its agents.

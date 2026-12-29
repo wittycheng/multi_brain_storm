@@ -165,7 +165,9 @@ class Remote(unittest.TestCase):
         self.start_server()
         self.remote("send", room, "@codex after restart")
         self.done(room)
-        self.assertIn("codex done (codex #2)", self.prompts("codex")[-1])
+        prompt = self.prompts("codex")[-1]
+        self.assertIn("codex done (Agent-A #2)", prompt)
+        self.assertNotIn("(codex #2)", prompt)
 
     def test_memory_limit_and_retry(self):
         self.streams()
@@ -188,6 +190,38 @@ class Remote(unittest.TestCase):
         self.remote("send", room, "retry")
         self.done(room)
         self.assertEqual([p.count("keep logs") for p in self.prompts("codex")], [1, 1])
+
+    def test_anonymous_names(self):
+        self.streams()
+        self.worker()
+        room = self.new("Einstein=codex,Newton=agy@mac")
+        sessions = self.remote("send", room, "/sessions")
+        self.assertIn("Einstein = Agent-A", sessions)
+        self.assertIn("Newton@mac = Agent-B", sessions)
+        self.remote("send", room, "/blind design")
+        messages = self.done(room)["messages"]
+        self.assertEqual({m["sender"] for m in messages}, {"You", "Einstein", "Newton"})
+        for name, own, peer in (("codex", "A", "B"), ("agy", "B", "A")):
+            first, review = self.prompts(name)
+            self.assertIn(f"as 'Agent-{own}'", first)
+            self.assertIn(f"Agent-{peer}", first)
+            self.assertIn(f"[Agent-{peer}]:", review)
+            self.assertNotIn("Einstein", first + review)
+            self.assertNotIn("Newton", first + review)
+
+        self.remote("send", room, "/remove Einstein")
+        self.remote("send", room, "/add codex Einstein")
+        stop(self.server)
+        self.start_server()
+        self.remote("send", room, "@Einstein check")
+        self.assertEqual(self.done(room)["messages"][-1]["sender"], "Einstein")
+        prompt = self.prompts("codex")[-1]
+        self.assertIn("as 'Agent-C'", prompt)
+        self.assertIn("[Agent-A]: codex done", prompt)
+        self.assertIn("[Agent-B]: agy done", prompt)
+        self.assertNotIn("Einstein", prompt)
+        self.assertNotIn("Newton", prompt)
+        self.assertEqual(len(self.prompts("agy")), 2)
 
     def test_blind_review(self):
         self.streams()

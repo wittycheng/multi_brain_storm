@@ -264,6 +264,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Append-only so removal never renumbers a peer. A reused display alias
+/// starts a new slot without changing the attribution of earlier replies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgentSlot {
+    alias: String,
+    first_seq: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
@@ -277,6 +285,8 @@ pub struct Room {
     #[serde(default)]
     pub default_permission: PermissionMode,
     pub members: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_slots: Vec<AgentSlot>,
     pub messages: Vec<Message>,
     pub next_seq: usize,
 }
@@ -285,7 +295,7 @@ impl Room {
     pub fn new(cwd: String, members: Vec<Member>, default_permission: PermissionMode) -> Self {
         let now = Utc::now();
         let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
-        Self {
+        let mut room = Self {
             id,
             title: "New Discussion".to_string(),
             cwd,
@@ -293,9 +303,87 @@ impl Room {
             updated_at: now,
             read_only: !default_permission.is_writable(),
             default_permission,
-            members,
+            agent_slots: Vec::new(),
+            members: Vec::new(),
             messages: Vec::new(),
             next_seq: 1,
+        };
+        for member in members {
+            room.add_member(member);
+        }
+        room
+    }
+
+    pub fn add_member(&mut self, member: Member) {
+        self.agent_slots.push(AgentSlot {
+            alias: member.alias.clone(),
+            first_seq: self.next_seq,
+        });
+        self.members.push(member);
+    }
+
+    /// Rooms saved before anonymous labels have only aliases. Include past
+    /// senders and introduce the new names without resetting native sessions.
+    pub fn upgrade_agent_slots(&mut self) {
+        if !self.agent_slots.is_empty() {
+            return;
+        }
+        for member in &mut self.members {
+            member.introduced = false;
+            self.agent_slots.push(AgentSlot {
+                alias: member.alias.clone(),
+                first_seq: 1,
+            });
+        }
+        for msg in &self.messages {
+            if msg.provider.is_some()
+                && !self
+                    .agent_slots
+                    .iter()
+                    .any(|s| s.alias.eq_ignore_ascii_case(&msg.sender))
+            {
+                self.agent_slots.push(AgentSlot {
+                    alias: msg.sender.clone(),
+                    first_seq: 1,
+                });
+            }
+        }
+    }
+
+    pub fn agent_name(&self, alias: &str, seq: usize) -> String {
+        let Some(mut index) = self
+            .agent_slots
+            .iter()
+            .rposition(|slot| slot.first_seq <= seq && slot.alias.eq_ignore_ascii_case(alias))
+        else {
+            // Incomplete historical metadata must never expose a display name.
+            return "Agent".into();
+        };
+        // A..Z, AA..AZ, BA...
+        let mut letters = String::new();
+        loop {
+            letters.insert(0, (b'A' + (index % 26) as u8) as char);
+            if index < 26 {
+                break;
+            }
+            index = index / 26 - 1;
+        }
+        format!("Agent-{letters}")
+    }
+
+    pub fn prompt_sender(&self, msg: &Message) -> String {
+        if msg.provider.is_some() {
+            self.agent_name(&msg.sender, msg.seq)
+        } else {
+            "User".into()
+        }
+    }
+
+    // Slot history is needed on disk but not in every streaming UI update.
+    pub fn journal_metadata(&self) -> Self {
+        Self {
+            agent_slots: self.agent_slots.clone(),
+            ..self.metadata()
         }
     }
 
@@ -309,6 +397,7 @@ impl Room {
             read_only: self.read_only,
             default_permission: self.default_permission,
             members: self.members.iter().map(Member::without_seen).collect(),
+            agent_slots: Vec::new(),
             messages: Vec::new(),
             next_seq: self.next_seq,
         }

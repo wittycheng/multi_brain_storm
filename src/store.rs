@@ -105,8 +105,9 @@ impl RoomStore {
 fn read_room(path: &Path) -> Result<Room> {
     let content =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let room: Room = serde_json::from_str(&content)
+    let mut room: Room = serde_json::from_str(&content)
         .with_context(|| format!("failed to parse {}", path.display()))?;
+    room.upgrade_agent_slots();
     Ok(room)
 }
 
@@ -114,6 +115,52 @@ fn read_room(path: &Path) -> Result<Room> {
 mod tests {
     use super::*;
     use crate::model::{Member, MessageTarget, ProviderKind};
+
+    #[test]
+    fn upgrade_reintroduces_anonymous_names_without_replaying_native_history() {
+        use crate::provider::{build_incremental_prompt, PromptContext};
+
+        let dir = std::env::temp_dir().join(format!("mbs_test_{}", uuid::Uuid::new_v4()));
+        let store = RoomStore::new(dir.clone()).unwrap();
+        let mut member = Member::new("Einstein".into(), ProviderKind::Codex);
+        member.introduced = true;
+        member.attached_existing = true;
+        member.session_id = Some("native".into());
+        member.seen_seqs.insert(1);
+        let mut room = Room::new("/tmp".into(), vec![member], Default::default());
+        for text in ["already delivered", "unread"] {
+            room.push_message(
+                "former-peer".into(),
+                Some(ProviderKind::Agy),
+                text.into(),
+                vec![],
+                MessageTarget::All,
+                false,
+            );
+        }
+        let mut legacy = serde_json::to_value(&room).unwrap();
+        legacy.as_object_mut().unwrap().remove("agent_slots");
+        fs::write(store.room_path(&room.id), legacy.to_string()).unwrap();
+        let loaded = store.load(&room.id).unwrap();
+        let member = &loaded.members[0];
+        assert_eq!(member.session_id.as_deref(), Some("native"));
+        for ctx in [
+            PromptContext::Normal,
+            PromptContext::Handoff,
+            PromptContext::Exec {
+                permission: crate::model::PermissionMode::Workspace,
+            },
+        ] {
+            let (prompt, seqs) = build_incremental_prompt(&loaded, member, ctx).unwrap();
+            assert_eq!(seqs, vec![2]);
+            assert!(prompt.contains("as 'Agent-A'"));
+            assert!(prompt.contains("[Agent-B]: unread"));
+            assert!(!prompt.contains("already delivered"));
+            assert!(!prompt.contains("Einstein"));
+            assert!(!prompt.contains("former-peer"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn roundtrip_save_and_load() {

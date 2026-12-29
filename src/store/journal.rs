@@ -136,7 +136,7 @@ impl Journal {
             count: room.messages.len(),
             bytes: self.bytes + delta.len() as u64,
             last_error: room.messages.last().is_some_and(|m| m.is_error),
-            room: room.metadata(),
+            room: room.journal_metadata(),
             seen: room.members.iter().map(|m| ranges(&m.seen_seqs)).collect(),
         };
         let next = serde_json::to_vec(&state)?;
@@ -311,6 +311,7 @@ impl RoomStore {
                 previous = end;
             }
         }
+        room.upgrade_agent_slots();
         Ok((self.bind(id, s.base, s.count, s.bytes, last), room))
     }
 }

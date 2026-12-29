@@ -668,7 +668,7 @@ impl App {
         member.acp_command = sess.acp_command;
         member.session_id = Some(sess.session_id.clone());
         member.attached_existing = true;
-        self.room.members.push(member);
+        self.room.add_member(member);
         let _ = self.store.save(&self.room);
         self.status_notice = Some(format!(
             "Added '{}' attached to {} session [{}]",
@@ -889,7 +889,7 @@ impl App {
             );
         if !self.is_busy() && starts_task {
             match self.store.load_memory(&self.room.id) {
-                Ok(text) => self.memory.refresh(text),
+                Ok(text) => self.memory.refresh(&self.room, text),
                 Err(e) => {
                     self.status_notice = Some(format!("Cannot load room memory: {e:#}"));
                     return;
@@ -1167,7 +1167,7 @@ impl App {
                         if self.room.member(&alias).is_some() {
                             self.status_notice = Some(format!("Member '{alias}' already exists."));
                         } else {
-                            self.room.members.push(Member::new(alias.clone(), provider));
+                            self.room.add_member(Member::new(alias.clone(), provider));
                             let _ = self.store.save(&self.room);
                             self.status_notice =
                                 Some(format!("Added member '{alias}' ({provider})"));
@@ -1250,8 +1250,9 @@ impl App {
                     };
                     let perm = self.room.effective_permission(m);
                     lines.push(format!(
-                        "  {} [{} · {} · {}] -> {}",
+                        "  {} = {} [{} · {} · {}] -> {}",
                         m.label(),
+                        self.room.agent_name(&m.alias, self.room.next_seq),
                         m.provider,
                         perm.badge(),
                         model_tag,
@@ -1446,7 +1447,7 @@ impl App {
         };
 
         let cmd_desc = cmd.join(" ");
-        self.room.members.push(Member::new_acp(alias.clone(), cmd));
+        self.room.add_member(Member::new_acp(alias.clone(), cmd));
         let _ = self.store.save(&self.room);
         self.status_notice = Some(format!("Added ACP member '{alias}' (`{cmd_desc}`)"));
     }

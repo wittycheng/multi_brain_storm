@@ -1,5 +1,5 @@
 use super::App;
-use crate::model::Member;
+use crate::model::{Member, Room};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
 
@@ -13,8 +13,28 @@ pub(super) struct RoomMemory {
     delivered: HashMap<String, String>,
 }
 
+/// Render only MBS pin citations, including those saved before anonymous names.
+/// Leave user text, code and the original file untouched.
+fn render_pin(line: &str, room: &Room) -> Option<String> {
+    let (text, number) = line.strip_suffix(')')?.rsplit_once(" #")?;
+    let seq = number.parse::<usize>().ok()?;
+    let msg = room.messages.get(seq.checked_sub(1)?)?;
+    if !text.starts_with("- **") || msg.seq != seq {
+        return None;
+    }
+    let body = text.strip_suffix(&msg.sender)?.strip_suffix(" (")?;
+    Some(format!("{body} ({} #{seq})", room.prompt_sender(msg)))
+}
+
 impl RoomMemory {
-    pub(super) fn refresh(&mut self, text: Option<String>) {
+    pub(super) fn refresh(&mut self, room: &Room, text: Option<String>) {
+        let text = text.map(|notes| {
+            notes
+                .lines()
+                .map(|line| render_pin(line, room).unwrap_or_else(|| line.to_owned()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
         if text != self.snapshot {
             self.snapshot = text;
             self.delivered.clear();
@@ -142,6 +162,27 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn pin_citations_are_anonymous_only_in_the_prompt() {
+        let mut app = test_app();
+        app.room.push_message(
+            "codex".into(),
+            Some(ProviderKind::Codex),
+            "Check the codex command".into(),
+            vec![],
+            MessageTarget::All,
+            false,
+        );
+        app.memory_command("/remember evidence #1").unwrap();
+        let notes = app.store.load_memory(&app.room.id).unwrap().unwrap();
+        assert!(notes.contains("(codex #1)"));
+        app.memory.refresh(&app.room, Some(notes));
+        let mut prompt = "task".to_string();
+        app.memory.prepend(&app.room.members[1], &mut prompt);
+        assert!(prompt.contains("Check the codex command (Agent-A #1)"));
+        assert!(!prompt.contains("(codex #1)"));
+    }
+
+    #[test]
     fn standalone_notes_are_room_scoped_and_do_not_become_messages() {
         let mut app = test_app();
         let room = app.room.clone();
@@ -154,7 +195,7 @@ mod tests {
             .unwrap()
             .contains("use SQLite"));
         let text = app.store.load_memory(&room.id).unwrap();
-        app.memory.refresh(text);
+        app.memory.refresh(&room, text);
         let mut prompt = "task".to_string();
         app.memory.prepend(&room.members[0], &mut prompt);
         assert!(prompt.contains("use SQLite"));
