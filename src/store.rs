@@ -1,11 +1,16 @@
+mod journal;
 use crate::model::Room;
 use anyhow::{Context, Result};
+pub use journal::Summary;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct RoomStore {
     rooms_dir: PathBuf,
+    // Only the live server instance for a single room uses a journal.
+    journal: Option<Arc<Mutex<journal::Journal>>>,
 }
 
 impl RoomStore {
@@ -27,7 +32,10 @@ impl RoomStore {
     pub fn new(rooms_dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&rooms_dir)
             .with_context(|| format!("failed to create rooms dir {}", rooms_dir.display()))?;
-        Ok(Self { rooms_dir })
+        Ok(Self {
+            rooms_dir,
+            journal: None,
+        })
     }
 
     pub fn room_path(&self, id: &str) -> PathBuf {
@@ -35,12 +43,16 @@ impl RoomStore {
     }
 
     pub fn save(&self, room: &Room) -> Result<PathBuf> {
+        if let Some(journal) = &self.journal {
+            return journal.lock().unwrap().save(room);
+        }
         let target = self.room_path(&room.id);
         let tmp = self.rooms_dir.join(format!(".{}.json.tmp", room.id));
         let json = serde_json::to_string_pretty(room)?;
         fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &target)
-            .with_context(|| format!("failed to rename {} -> {}", tmp.display(), target.display()))?;
+        fs::rename(&tmp, &target).with_context(|| {
+            format!("failed to rename {} -> {}", tmp.display(), target.display())
+        })?;
         Ok(target)
     }
 
@@ -90,8 +102,8 @@ impl RoomStore {
 }
 
 fn read_room(path: &Path) -> Result<Room> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let content =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     let room: Room = serde_json::from_str(&content)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     Ok(room)

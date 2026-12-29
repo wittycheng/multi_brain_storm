@@ -88,6 +88,20 @@ mbs remote --host my-host stop "$room"       # finish the current speaker
 mbs remote --host my-host stop "$room" --now # interrupt if still running
 ```
 
+## Room storage and cache
+
+The server scans filenames at startup. Opening a room loads its full transcript. Listing rooms uses small summaries. On the first listing after a restart, older JSON files without summaries are scanned one at a time. This can take longer on a network filesystem.
+
+By default the server caches four recent rooms. Use `mbs server --cache-rooms 2` to reduce that target. When the cache fills, it releases the least recently used eligible room first. A sweep every 15 seconds also releases rooms idle for five minutes. Connected clients, active turns, pending discussions and unsaved changes keep rooms in memory even above the target. The limit counts rooms, so a single large active transcript can still use significant memory.
+
+Under `$MBS_HOME/server/rooms/` each room can have three files.
+
+- `ID.json` holds the original history for rooms created by an older server. The current server leaves this file intact.
+- `ID.jsonl` contains newly appended messages. Each line holds one complete transcript entry, including error flags for interrupted replies.
+- `ID.state` stores room metadata, native session bindings, compressed delivery ranges, and the committed length of the message log. The server flushes new messages before replacing this file atomically. After a failed write it ignores any extra bytes past the committed length and replaces them on the next append.
+
+Stop the server before copying a backup. Keep the whole directory together. Older binaries only read the original JSON and cannot see changes stored by this version. Standalone rooms keep their original JSON format.
+
 ## Recovery and privacy
 
 - After a connection loss the TUI retries the same room ID and loads a fresh snapshot. Between snapshots each viewer receives appended messages and changes to live output. An unconfirmed command might have reached the server. Check history before sending again.
@@ -105,3 +119,11 @@ python3 tests/remote.py target/release/mbs
 ```
 
 The integration tests use temporary directories, mock native CLIs, a pseudo-terminal and a local SSH shim that runs the real bridge. They need no provider credentials or network access.
+
+For a memory comparison, supply a baseline binary followed by the new release binary.
+
+```sh
+python3 tests/server_memory.py /path/to/baseline target/release/mbs > memory.csv
+```
+
+The benchmark runs three trials in temporary homes on macOS or Linux. Each row gives the server's median resident set size across seven samples, excluding clients and child processes. The large fixture has 100 rooms with 500 messages of 2 KiB each. One client opens all 100 in order, then runs 50 turns against a mock CLI. Startup time is measured until the socket appears.

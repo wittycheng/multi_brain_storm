@@ -134,7 +134,11 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a private, single-user room server in the foreground
-    Server,
+    Server {
+        /// Number of recent rooms to cache. Open and running rooms stay pinned.
+        #[arg(long, default_value_t = 4)]
+        cache_rooms: usize,
+    },
     /// Open the local TUI against a server on this machine or an SSH host
     Connect(remote::Connect),
     /// List, create, inspect or control server rooms without a terminal
@@ -193,7 +197,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     if let Some(cmd) = cli.command {
         match cmd {
-            Commands::Server => return remote::serve(&cwd).await,
+            Commands::Server { cache_rooms } => return remote::serve(&cwd, cache_rooms).await,
             Commands::Bridge => unreachable!(),
             Commands::Connect(opts) => return remote::connect(opts, store).await,
             Commands::Remote(opts) => return remote::control(opts).await,

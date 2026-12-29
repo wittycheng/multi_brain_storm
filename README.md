@@ -16,6 +16,8 @@ mbs -C /path/to/project server
 mbs connect my-host --new --agents codex,agy
 ```
 
+The server loads transcripts on demand and caches four recently used rooms by default. See [room storage and cache settings](docs/remote.md#room-storage-and-cache).
+
 Start `/discuss 3 Review the design`, then press **Ctrl+Q** to detach. Run `mbs connect my-host` to return to the latest room. You can also [bring an agent from your laptop into the room](docs/remote.md#run-agents-on-two-machines).
 
 ![mbs terminal demo](docs/demo.gif)
@@ -176,7 +178,7 @@ mbs rooms | sessions | models | doctor           # Non-TUI inspection utilities
 
 ## How It Works
 
-1. **Incremental Room Sync (`seen_seqs`)**: Room state is saved as plain JSON under `~/.mbs/rooms/<room_id>.json`. Each member tracks `seen_seqs`, so on every turn it receives only the new messages from you and other agents since its previous turn, appended directly into its own native CLI session.
+1. **Incremental Room Sync (`seen_seqs`)**: Standalone room state is saved as plain JSON under `~/.mbs/rooms/<room_id>.json`. Each member tracks `seen_seqs`, so on every turn it receives only the new messages from you and other agents since its previous turn, appended directly into its own native CLI session.
 2. **Per-Turn Subprocess Isolation**: Each turn runs in a separate CLI process or ACP stdio session with its own model, effort and sandbox settings. A normal stop lets the current speaker finish and save its native session.
 3. **Interrupted replies**: The room keeps partial output as an error for review. It does not count toward convergence, mark messages as seen, or enter another agent’s prompt. This only controls the shared transcript. Each CLI manages its own native history.
 

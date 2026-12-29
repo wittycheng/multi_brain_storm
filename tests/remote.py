@@ -81,8 +81,8 @@ class Remote(unittest.TestCase):
         self.addCleanup(stop, proc)
         return proc
 
-    def start_server(self):
-        self.server = self.spawn("-C", "project", "server", env=self.server_env)
+    def start_server(self, *options):
+        self.server = self.spawn("-C", "project", "server", *options, env=self.server_env)
         wait_for(lambda: (self.root / "server-home/server/mbs.sock").exists())
 
     def worker(self, path="laptop"):
@@ -188,6 +188,34 @@ class Remote(unittest.TestCase):
             self.assertEqual(frame["active"]["agy"]["text"], "")
         pause.unlink()
         self.done(room)
+
+    def test_eviction_and_background_turn(self):
+        stop(self.server)
+        self.start_server("--cache-rooms", "1")
+        room = self.new()
+        pause = self.root / "pause-codex"
+        pause.touch()
+        self.remote("send", room, "first")
+        wait_for(lambda: self.show(room)["room"]["members"][0]["session_id"])
+        for _ in range(3):
+            self.new()
+        self.assertIn("codex", self.show(room)["active"])
+        pause.unlink()
+        original = self.done(room)
+        self.new()
+        self.new()
+        self.assertEqual(original, self.done(room))
+        self.remote("send", room, "second")
+        restored = self.done(room)
+        self.assertEqual(len(restored["messages"]), 4)
+        self.assertEqual((self.root / "prompts").read_text().count("first"), 1)
+        log = self.root / f"server-home/server/rooms/{room}.jsonl"
+        self.assertEqual([json.loads(line)["seq"] for line in log.read_text().splitlines()],
+                         [1, 2, 3, 4])
+        stop(self.server)
+        self.start_server()
+        self.assertIn(room, self.remote("list"))
+        self.assertEqual(self.done(room), restored)
 
     def test_server_shutdown(self):
         room = self.new()

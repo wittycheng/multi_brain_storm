@@ -56,15 +56,7 @@ pub enum Reply {
     Cancel { job: String },
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Summary {
-    pub id: String,
-    pub title: String,
-    pub members: Vec<String>,
-    pub messages: usize,
-    pub status: String,
-    pub updated: chrono::DateTime<chrono::Utc>,
-}
+pub use crate::store::Summary;
 
 /// First frame replaces local state. Subsequent frames carry only appended
 /// history, plus live text suffixes and small current control state.

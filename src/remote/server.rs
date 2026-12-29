@@ -4,7 +4,7 @@ use super::{
     Spec, Workers,
 };
 use crate::{
-    app::App,
+    app::{App, DispatchMode},
     model::{Member, PermissionMode, Room},
     store::RoomStore,
 };
@@ -18,6 +18,7 @@ use std::{
 use tokio::{
     net::UnixListener,
     sync::{mpsc, watch},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -27,16 +28,17 @@ struct Live {
 }
 
 impl Live {
-    fn start(room: Room, hub: &Hub) -> Self {
+    fn start(room: Room, store: RoomStore, hub: &Hub, mode: DispatchMode) -> Self {
         let (tx, mut events) = mpsc::unbounded_channel();
         let mut app = App::new(
-            hub.store.clone(),
+            store,
             room,
             tx,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
         );
         app.workers = Some(hub.workers.clone());
+        app.dispatch_mode = mode;
         let live = Self {
             app: Arc::new(Mutex::new(app)),
             updates: watch::channel(()).0,
@@ -47,7 +49,13 @@ impl Live {
             let mut batch = Vec::with_capacity(crate::STREAM_BATCH);
             while events.recv_many(&mut batch, crate::STREAM_BATCH).await > 0 {
                 let Some(app) = app.upgrade() else { break };
-                app.lock().unwrap().handle_stream_batch(batch.drain(..));
+                let mut a = app.lock().unwrap();
+                a.handle_stream_batch(batch.drain(..));
+                if a.store.unsaved() {
+                    a.status_notice =
+                        Some("Room save failed. Keeping unsaved changes in memory.".into());
+                }
+                drop(a);
                 changes.send_replace(());
             }
         });
@@ -68,14 +76,7 @@ impl Live {
         } else {
             "idle".into()
         };
-        Summary {
-            id: r.id.clone(),
-            title: r.title.clone(),
-            members: r.members.iter().map(Member::label).collect(),
-            messages: r.messages.len(),
-            status,
-            updated: r.updated_at,
-        }
+        Summary::from_room(r, status)
     }
 
     fn send(&self, line: &str) -> Result<String> {
@@ -190,33 +191,114 @@ fn parse_member(spec: &str, workers: &Workers) -> Result<Member> {
     Ok(member)
 }
 
+const IDLE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct Entry {
+    summary: Option<Summary>,
+    loaded: Option<Live>,
+    mode: Option<DispatchMode>,
+    touched: Option<Instant>,
+}
+
+impl Entry {
+    fn summary(&mut self, id: &str, store: &RoomStore) -> Result<Summary> {
+        if let Some(live) = &self.loaded {
+            return Ok(live.summary());
+        }
+        if let Some(summary) = &self.summary {
+            return Ok(summary.clone());
+        }
+        let summary = store.server_summary(id)?;
+        self.summary = Some(summary.clone());
+        Ok(summary)
+    }
+
+    fn evict(&mut self) -> bool {
+        let Some(live) = self.loaded.as_ref() else {
+            return false;
+        };
+        // The index owns one strong reference. Subscriptions and in-flight
+        // sends own additional references. The event loop holds a Weak at rest.
+        if Arc::strong_count(&live.app) != 1 {
+            return false;
+        }
+        let app = live.app.lock().unwrap();
+        if app.is_busy() || app.store.unsaved() {
+            return false;
+        }
+        self.mode = Some(app.dispatch_mode);
+        drop(app);
+        self.summary = Some(live.summary());
+        self.loaded = None;
+        true
+    }
+}
+
 struct Hub {
-    rooms: Mutex<BTreeMap<String, Live>>,
+    rooms: Mutex<BTreeMap<String, Entry>>,
     workers: Workers,
     store: RoomStore,
     cwd: String,
+    limit: usize,
 }
 
 impl Hub {
     fn list(&self) -> Vec<Summary> {
-        let mut list: Vec<_> = self
-            .rooms
-            .lock()
-            .unwrap()
-            .values()
-            .map(Live::summary)
+        let mut rooms = self.rooms.lock().unwrap();
+        let mut list: Vec<_> = rooms
+            .iter_mut()
+            .filter_map(|(id, entry)| match entry.summary(id, &self.store) {
+                Ok(summary) => Some(summary),
+                Err(e) => {
+                    eprintln!("cannot list room {id}: {e:#}");
+                    None
+                }
+            })
             .collect();
         list.sort_by_key(|r| std::cmp::Reverse(r.updated));
         list
     }
 
+    fn trim(&self, rooms: &mut BTreeMap<String, Entry>) {
+        let mut recent: Vec<_> = rooms.values_mut().filter(|e| e.loaded.is_some()).collect();
+        recent.sort_unstable_by_key(|e| e.touched);
+        let mut count = recent.len();
+        for entry in recent {
+            if count <= self.limit && entry.touched.is_some_and(|t| t.elapsed() < IDLE_TTL) {
+                break;
+            }
+            if entry.evict() {
+                count -= 1;
+            }
+        }
+    }
+
     fn find(&self, id: &str) -> Result<Live> {
         ensure!(!id.is_empty(), "specify a room ID");
-        let rooms = self.rooms.lock().unwrap();
-        let mut it = rooms.iter().filter(|(k, _)| k.starts_with(id));
-        let (_, live) = it.next().context("room not found")?;
+        let mut rooms = self.rooms.lock().unwrap();
+        let mut it = rooms
+            .range_mut(id.to_owned()..)
+            .take_while(|(k, _)| k.starts_with(id));
+        let (key, entry) = it.next().context("room not found")?;
         ensure!(it.next().is_none(), "ambiguous room id");
-        Ok(live.clone())
+        entry.touched = Some(Instant::now());
+        if let Some(live) = &entry.loaded {
+            return Ok(live.clone());
+        }
+        let (store, room) = self
+            .store
+            .load_server_room(key)
+            .with_context(|| format!("cannot load room {key}"))?;
+        let live = Live::start(
+            room,
+            store,
+            self,
+            entry.mode.unwrap_or(DispatchMode::Parallel),
+        );
+        entry.loaded = Some(live.clone());
+        self.trim(&mut rooms);
+        Ok(live)
     }
 
     fn open(&self, id: Option<String>, new: Option<Spec>) -> Result<Live> {
@@ -251,10 +333,18 @@ impl Hub {
         };
         let mut rooms = self.rooms.lock().unwrap();
         ensure!(!rooms.contains_key(&room.id), "room id collision; retry");
-        self.store.save(&room)?;
+        let store = self.store.create_server_room(&room)?;
         let id = room.id.clone();
-        let live = Live::start(room, self);
-        rooms.insert(id, live.clone());
+        let live = Live::start(room, store, self, DispatchMode::Parallel);
+        rooms.insert(
+            id,
+            Entry {
+                loaded: Some(live.clone()),
+                touched: Some(Instant::now()),
+                ..Entry::default()
+            },
+        );
+        self.trim(&mut rooms);
         Ok(live)
     }
 }
@@ -283,22 +373,8 @@ impl Subscription {
         self.changes.borrow_and_update();
         let a = self.live.app.lock().unwrap();
         let r = &a.room;
-        let mut members = r.members.clone();
-        for m in &mut members {
-            m.seen_seqs.clear();
-        }
-        let room = Room {
-            id: r.id.clone(),
-            title: r.title.clone(),
-            cwd: r.cwd.clone(),
-            created_at: r.created_at,
-            updated_at: r.updated_at,
-            read_only: r.read_only,
-            default_permission: r.default_permission,
-            members,
-            messages: r.messages[self.messages..].to_vec(),
-            next_seq: r.next_seq,
-        };
+        let mut room = r.metadata();
+        room.messages = r.messages[self.messages..].to_vec();
         self.messages = r.messages.len();
         let notes = a.system_notes[self.notes..].to_vec();
         self.notes = a.system_notes.len();
@@ -373,12 +449,12 @@ async fn session(hub: Arc<Hub>, mut wire: Wire) -> Result<()> {
                 Ok(sub.as_mut().unwrap().frame(false))
             }
         };
-        let msg = response.unwrap_or_else(|e| Reply::Error(e.to_string()));
+        let msg = response.unwrap_or_else(|e| Reply::Error(format!("{e:#}")));
         wire.send(&msg).await?;
     }
 }
 
-pub async fn serve(cwd: &str) -> Result<()> {
+pub async fn serve(cwd: &str, cache_rooms: usize) -> Result<()> {
     let dir = directory()?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -397,28 +473,24 @@ pub async fn serve(cwd: &str) -> Result<()> {
     }
     let cwd = Path::new(cwd).canonicalize()?;
     ensure!(cwd.is_dir(), "invalid server directory");
+    let store = RoomStore::new(dir.join("rooms"))?;
+    let ids = store.server_ids()?;
+    let count = ids.len();
     let hub = Arc::new(Hub {
-        rooms: Mutex::default(),
+        rooms: Mutex::new(ids.into_iter().map(|id| (id, Entry::default())).collect()),
         workers: Workers::default(),
-        store: RoomStore::new(dir.join("rooms"))?,
+        store,
+        limit: cache_rooms,
         cwd: cwd.to_string_lossy().into_owned(),
     });
-    for r in hub.store.list()? {
-        hub.rooms
-            .lock()
-            .unwrap()
-            .insert(r.id.clone(), Live::start(r, &hub));
-    }
     let listener = UnixListener::bind(&path)
         .context("bind private server socket (use a shorter MBS_HOME if necessary)")?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    eprintln!(
-        "mbs server ready at {} ({} rooms)",
-        path.display(),
-        hub.list().len()
-    );
+    eprintln!("mbs server ready at {} ({} rooms)", path.display(), count);
+    let mut sweep = tokio::time::interval(Duration::from_secs(15));
     loop {
         tokio::select! {
+            _ = sweep.tick() => hub.trim(&mut hub.rooms.lock().unwrap()),
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
             stream = listener.accept() => {
@@ -436,8 +508,84 @@ pub async fn serve(cwd: &str) -> Result<()> {
     }
     drop(listener);
     let _ = std::fs::remove_file(&path);
-    for live in hub.rooms.lock().unwrap().values() {
-        live.app.lock().unwrap().finish_exit()?;
+    let mut result = Ok(());
+    for live in hub
+        .rooms
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|e| e.loaded.as_ref())
+    {
+        let mut app = live.app.lock().unwrap();
+        let saved = if app.is_busy() {
+            app.finish_exit()
+        } else if app.store.unsaved() {
+            app.store.save(&app.room).map(|_| ())
+        } else {
+            continue;
+        };
+        if let Err(e) = saved {
+            eprintln!("failed to save room {}: {e:#}", app.room.id);
+            result = Err(e);
+        }
     }
-    Ok(())
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lru_pins_subscribers_and_releases_expired_rooms() {
+        let dir = std::env::temp_dir().join(format!("mbs-cache-{}", uuid::Uuid::new_v4()));
+        let hub = Hub {
+            rooms: Mutex::default(),
+            workers: Workers::default(),
+            store: RoomStore::new(dir.clone()).unwrap(),
+            cwd: dir.to_string_lossy().into_owned(),
+            limit: 2,
+        };
+        let create = || {
+            let live = hub
+                .open(
+                    None,
+                    Some(Spec {
+                        agents: Some("codex".into()),
+                        cwd: None,
+                    }),
+                )
+                .unwrap();
+            live.summary().id
+        };
+        let loaded = |id: &str| hub.rooms.lock().unwrap()[id].loaded.is_some();
+        let first = create();
+        let second = create();
+        hub.find(&first).unwrap().send("/mode seq").unwrap();
+        let third = create();
+        assert!(loaded(&first) && loaded(&third) && !loaded(&second));
+        assert_eq!(hub.list().len(), 3);
+        assert!(!loaded(&second));
+        let sub = Subscription::new(hub.find(&second).unwrap());
+        assert!(!loaded(&first));
+        let reopened = hub.find(&first).unwrap();
+        assert_eq!(
+            reopened.app.lock().unwrap().dispatch_mode,
+            DispatchMode::Sequential
+        );
+        drop(reopened);
+        let fourth = create();
+        assert!(loaded(&second) && loaded(&fourth));
+        drop(sub);
+        {
+            let mut rooms = hub.rooms.lock().unwrap();
+            for entry in rooms.values_mut() {
+                entry.touched = Some(Instant::now() - IDLE_TTL);
+            }
+            hub.trim(&mut rooms);
+            assert!(rooms.values().all(|e| e.loaded.is_none()));
+        }
+        assert_eq!(hub.list().len(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

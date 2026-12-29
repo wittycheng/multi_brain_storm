@@ -198,6 +198,23 @@ impl Member {
         }
     }
 
+    /// Both server snapshots and network frames handle delivery history separately.
+    pub fn without_seen(&self) -> Self {
+        Self {
+            worker: self.worker.clone(),
+            alias: self.alias.clone(),
+            provider: self.provider,
+            session_id: self.session_id.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            permission: self.permission,
+            acp_command: self.acp_command.clone(),
+            seen_seqs: BTreeSet::new(),
+            introduced: self.introduced,
+            attached_existing: self.attached_existing,
+        }
+    }
+
     pub fn label(&self) -> String {
         match &self.worker {
             Some(w) => format!("{}@{}", self.alias, w.name),
@@ -277,6 +294,21 @@ impl Room {
             members,
             messages: Vec::new(),
             next_seq: 1,
+        }
+    }
+
+    pub fn metadata(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            cwd: self.cwd.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            read_only: self.read_only,
+            default_permission: self.default_permission,
+            members: self.members.iter().map(Member::without_seen).collect(),
+            messages: Vec::new(),
+            next_seq: self.next_seq,
         }
     }
 
