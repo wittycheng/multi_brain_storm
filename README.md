@@ -29,12 +29,12 @@ When you want two coding agents to debate a design or cross-check each other's w
 
 - **Bidirectional native session reuse**:
   - **On entry**: attach existing native sessions (`/attach` or `--codex <id> --agy <id> --claude <id>`) so agents bring prior context straight into the room.
-  - **On exit**: every turn runs against each CLI's real `session_id`, so closing `mbs` leaves the entire multi-agent discussion intact in `codex resume <id>`, `agy -r <id>`, `claude --resume <id>`, or ACP `session/load`.
+  - **On exit**: every turn runs against each CLI's real `session_id`, so you can resume completed turns with `codex resume <id>`, `agy -r <id>`, `claude --resume <id>`, or ACP `session/load`.
 - **Safe read-only discussion → single-executor handoff**:
   - Rooms start in `ro` (read-only) by default. Let multiple agents debate freely, then run `/exec codex [mode] <task>` to let one agent execute alone while peers remain read-only, or `/handoff codex` to jump into the native interactive CLI and return to `mbs` with the latest summary synced back automatically.
   - Supports 4 permission levels (`ro`, `workspace`, `auto`, `yolo`) per room or per member (`/perm`), with an automatic sequential guard whenever 2+ members are writable.
 - **Autonomous multi-round discussion**:
-  - `/discuss 3 [topic]` lets agents alternate turns responding directly to each other, with automatic `[CONVERGED]` early stopping, live human interjection (just type and press Enter), and instant `Esc` cancellation.
+  - `/discuss 3 [topic]` lets agents alternate turns responding directly to each other, with automatic `[CONVERGED]` early stopping, live human interjection (just type and press Enter), and two-stage stopping. Press `Esc` once to finish the current reply without starting another speaker. Once the stopping notice appears, press `Esc` again to interrupt immediately.
 - **Live model & reasoning effort picker**:
   - Select at launch (`mbs -m` or `--codex-model` / `--codex-effort`) or switch mid-conversation with `/model` without breaking native session continuity.
 - **Terminal Markdown & LaTeX math rendering**:
@@ -155,8 +155,10 @@ mbs rooms | sessions | models | doctor           # Non-TUI inspection utilities
 | `/add acp [alias --] <cmd...>` | Add any ACP agent dynamically to the room |
 | `/remove <alias>` | Remove a member from the room |
 | `/math` | Toggle rendered Unicode math vs. highlighted raw LaTeX |
-| `/stop` / `Esc` | Cancel active turns and stop `/discuss` |
-| `/help` / `Ctrl+Q` | Open help modal / save room and quit |
+| `/stop` / `Esc` | During `/discuss`, stop after the current speaker. Repeat to interrupt immediately. Outside discussion, cancel immediately. |
+| `Ctrl+C` | Cancel active turns immediately, or quit if idle |
+| `Ctrl+Q` / `/quit` | Stop scheduling turns, save the room and quit. Allow active replies up to 3 seconds to finish. |
+| `/help` | Open help |
 
 **Editing & navigation**: `Enter` sends, `Shift+Enter` or `Ctrl+J` inserts a newline, `PageUp`/`PageDown` or mouse wheel scrolls the transcript, `End` jumps to bottom.
 
@@ -164,8 +166,11 @@ mbs rooms | sessions | models | doctor           # Non-TUI inspection utilities
 
 ## How It Works
 
-1. **Incremental Room Sync (`seen_seqs`)**: Room state is saved as plain JSON under `~/.mbs/rooms/<room_id>.json`. Each member tracks `last_seen_seq`, so on every turn it receives only the new messages from you and other agents since its previous turn, appended directly into its own native CLI session.
-2. **Per-Turn Subprocess Isolation**: Rather than keeping an opaque long-lived daemon, each turn invokes the target CLI (`codex exec --json`, `agy -p --output-format stream-json`, `claude -p --output-format stream-json`, or an ACP stdio session with `session/resume` / `session/load`) with the exact model, effort, and OS-level sandbox flags requested for that turn. Switching between `ro` discussion and `workspace` execution takes effect strictly at the OS/CLI boundary, and `Esc` cleanly terminates active turns.
+1. **Incremental Room Sync (`seen_seqs`)**: Room state is saved as plain JSON under `~/.mbs/rooms/<room_id>.json`. Each member tracks `seen_seqs`, so on every turn it receives only the new messages from you and other agents since its previous turn, appended directly into its own native CLI session.
+2. **Per-Turn Subprocess Isolation**: Each turn runs in a separate CLI process or ACP stdio session with its own model, effort and sandbox settings. A normal stop lets the current speaker finish and save its native session.
+3. **Interrupted replies**: The room keeps partial output as an error for review. It does not count toward convergence, mark messages as seen, or enter another agent’s prompt. This only controls the shared transcript. Each CLI manages its own native history.
+
+When quitting, press `Esc` or `Ctrl+Q` again to skip the wait. After cancellation, mbs waits up to one more second for final events and saves any partial text it received. If the OS kills mbs outright, `mbs --resume` can only recover the last saved room snapshot.
 
 ---
 

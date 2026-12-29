@@ -8,9 +8,22 @@ use crate::provider::{build_incremental_prompt, execute_turn, PromptContext, Tur
 use crate::sessions::{discover_all_sessions, same_dir};
 use crate::store::RoomStore;
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+const QUIT_GRACE: Duration = Duration::from_secs(3);
+const CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopState {
+    Running,
+    AfterSpeaker,
+    Quitting(Instant),
+    CancellingForExit(Instant),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchMode {
@@ -62,6 +75,8 @@ pub enum Modal {
 pub struct App {
     pub store: RoomStore,
     pub room: Room,
+    /// Changes even when reloading a different snapshot of the same room.
+    pub room_generation: u64,
     pub dispatch_mode: DispatchMode,
     pub math_mode: MathMode,
     pub input: String,
@@ -86,7 +101,7 @@ pub struct App {
     pub status_notice: Option<String>,
     /// Chronological system notes anchored after a specific message `seq` (0 = before first msg).
     pub system_notes: Vec<(usize, String)>,
-    pub should_quit: bool,
+    stop: StopState,
 
     pub event_tx: mpsc::UnboundedSender<StreamEvent>,
     pub sessions_tx: mpsc::UnboundedSender<Vec<DiscoveredSession>>,
@@ -104,6 +119,7 @@ impl App {
         Self {
             store,
             room,
+            room_generation: 0,
             dispatch_mode: DispatchMode::Parallel,
             math_mode: MathMode::Unicode,
             input: String::new(),
@@ -124,11 +140,18 @@ impl App {
             saved_rooms: Vec::new(),
             status_notice: None,
             system_notes: Vec::new(),
-            should_quit: false,
+            stop: StopState::Running,
             event_tx,
             sessions_tx,
             models_tx,
         }
+    }
+
+    fn replace_room(&mut self, room: Room) {
+        self.room = room;
+        self.room_generation = self.room_generation.wrapping_add(1);
+        self.system_notes.clear();
+        self.scroll_to_bottom();
     }
 
     pub fn is_busy(&self) -> bool {
@@ -326,21 +349,29 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
-            self.cancel_all_turns();
-            let _ = self.store.save(&self.room);
-            self.should_quit = true;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let quit = ctrl && key.code == KeyCode::Char('q');
+        let interrupt = ctrl && key.code == KeyCode::Char('c');
+        let escape = key.code == KeyCode::Esc;
+        if key.kind == KeyEventKind::Repeat && (quit || interrupt || escape) {
             return;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if self.is_busy() {
-                self.cancel_all_turns();
-                self.status_notice =
-                    Some("Cancelled active turn(s). Press Ctrl+C again to quit.".into());
-            } else {
-                let _ = self.store.save(&self.room);
-                self.should_quit = true;
+        if matches!(
+            self.stop,
+            StopState::Quitting(_) | StopState::CancellingForExit(_)
+        ) {
+            if (quit || interrupt || escape) && matches!(self.stop, StopState::Quitting(_)) {
+                self.force_quit(Instant::now());
             }
+            return;
+        }
+        if quit || (interrupt && !self.is_busy()) {
+            self.request_quit();
+            return;
+        }
+        if interrupt {
+            self.cancel_all_turns();
+            self.status_notice = Some("Cancellation requested.".into());
             return;
         }
 
@@ -666,9 +697,7 @@ impl App {
                         nm
                     })
                     .collect();
-                self.room = Room::new(cwd, members, perm);
-                self.system_notes.clear();
-                self.scroll_to_bottom();
+                self.replace_room(Room::new(cwd, members, perm));
                 self.status_notice = Some(format!("Created new room #{}", self.room.id));
                 self.modal = Modal::None;
             }
@@ -677,9 +706,7 @@ impl App {
                     if let Some(target_room) = self.saved_rooms.get(selected).cloned() {
                         self.cancel_all_turns();
                         let _ = self.store.save(&self.room);
-                        self.room = target_room;
-                        self.system_notes.clear();
-                        self.scroll_to_bottom();
+                        self.replace_room(target_room);
                         self.status_notice = Some(format!("Switched to room #{}", self.room.id));
                         self.modal = Modal::None;
                     }
@@ -691,22 +718,7 @@ impl App {
 
     fn handle_main_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => {
-                if self.is_busy() {
-                    let was_auto = self.auto_discussion.take();
-                    self.cancel_all_turns();
-                    if let Some(ad) = was_auto {
-                        self.status_notice = Some(format!(
-                            "Stopped autonomous discussion at round {}/{}.",
-                            ad.current_round, ad.total_rounds
-                        ));
-                    } else {
-                        self.status_notice = Some("Cancelled running turn(s)".into());
-                    }
-                } else {
-                    self.status_notice = None;
-                }
-            }
+            KeyCode::Esc => self.request_stop(),
             KeyCode::PageUp => self.scroll_up(10),
             KeyCode::PageDown => self.scroll_down(10),
             KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_up(3),
@@ -878,7 +890,7 @@ impl App {
             ad.converged_in_round = 0;
             let _ = self.store.save(&self.room);
             self.status_notice =
-                Some("Interjected — next speaker will see your message (Esc to stop auto).".into());
+                Some("Interjected — next speaker will see your message (Esc to finish after this reply).".into());
             return;
         }
 
@@ -961,11 +973,7 @@ impl App {
         let rest: Vec<&str> = parts.collect();
 
         match cmd {
-            "/quit" | "/q" | "/exit" => {
-                self.cancel_all_turns();
-                let _ = self.store.save(&self.room);
-                self.should_quit = true;
-            }
+            "/quit" | "/q" | "/exit" => self.request_quit(),
             "/help" | "/h" => {
                 self.modal = Modal::Help;
             }
@@ -1030,8 +1038,7 @@ impl App {
             },
             "/stop" => {
                 if self.is_busy() {
-                    self.cancel_all_turns();
-                    self.status_notice = Some("Stopped active turn / autonomous discussion.".into());
+                    self.request_stop();
                 } else {
                     self.status_notice = Some("Nothing is running.".into());
                 }
@@ -1568,10 +1575,10 @@ impl App {
 
         self.status_notice = Some(if total_rounds > 1 {
             format!(
-                "Autonomous discussion started (Round 1/{total_rounds}) — type to interject, Esc to stop"
+                "Autonomous discussion started (Round 1/{total_rounds}) — type to interject, Esc to finish after this reply"
             )
         } else {
-            "Running 1-round peer discussion (alternating turns)...".into()
+            "Running 1-round discussion. Esc to finish after this reply.".into()
         });
 
         self.spawn_member_turn(
@@ -1666,7 +1673,80 @@ impl App {
         });
     }
 
-    pub fn cancel_all_turns(&mut self) {
+    pub fn stop_hint(&self) -> Option<&'static str> {
+        match self.stop {
+            StopState::Running => None,
+            StopState::AfterSpeaker => Some("Stopping after this reply. Esc again to cancel now."),
+            StopState::Quitting(_) => {
+                Some("Saving and quitting in up to 3s. Esc to cancel turns now.")
+            }
+            StopState::CancellingForExit(_) => {
+                Some("Cancelling turns and saving partial replies...")
+            }
+        }
+    }
+
+    fn request_stop(&mut self) {
+        // Drop the schedule, keeping the speaker's process and cancellation
+        // channel alive. A second request now takes the immediate path.
+        if self.auto_discussion.take().is_some() && !self.active_turns.is_empty() {
+            self.pending_seq_queue.clear();
+            self.stop = StopState::AfterSpeaker;
+            self.status_notice = None;
+        } else if self.is_busy() {
+            self.cancel_all_turns();
+            self.status_notice = Some("Cancellation requested.".into());
+        } else {
+            self.status_notice = None;
+        }
+    }
+
+    fn request_quit(&mut self) {
+        self.modal = Modal::None;
+        self.pending_seq_queue.clear();
+        self.auto_discussion = None;
+        self.stop = StopState::Quitting(Instant::now() + QUIT_GRACE);
+    }
+
+    fn force_quit(&mut self, now: Instant) {
+        self.cancel_all_turns();
+        self.stop = StopState::CancellingForExit(now + CANCEL_GRACE);
+    }
+
+    // The normal event loop keeps draining provider output during shutdown.
+    // Active turns also keep the spinner clock running to enforce both deadlines.
+    pub fn ready_to_quit(&mut self, now: Instant) -> bool {
+        match self.stop {
+            StopState::Running | StopState::AfterSpeaker => false,
+            _ if self.active_turns.is_empty() => true,
+            StopState::Quitting(deadline) => {
+                if now >= deadline {
+                    self.force_quit(now);
+                }
+                false
+            }
+            StopState::CancellingForExit(deadline) => now >= deadline,
+        }
+    }
+
+    // A provider may hang or the terminal may close before Finished arrives.
+    // Preserve the text already received, without scheduling another speaker.
+    pub fn finish_exit(&mut self) -> Result<()> {
+        self.cancel_all_turns();
+        for alias in self.active_turns.keys().cloned().collect::<Vec<_>>() {
+            self.handle_stream_event(StreamEvent::Finished {
+                alias,
+                final_text: String::new(),
+                session_id: None,
+                tools: vec![],
+                error: Some("interrupted during exit".into()),
+            });
+        }
+        self.save_now()
+    }
+
+    fn cancel_all_turns(&mut self) {
+        self.stop = StopState::Running;
         self.pending_seq_queue.clear();
         self.auto_discussion = None;
         for (_, tx) in self.cancel_txs.drain() {
@@ -1674,7 +1754,18 @@ impl App {
         }
     }
 
-    pub fn handle_stream_event(&mut self, ev: StreamEvent) {
+    /// Preserve provider order across agents. A completion requests an immediate
+    /// draw, but later events in the same batch must still be applied.
+    pub fn handle_stream_batch(&mut self, events: impl IntoIterator<Item = StreamEvent>) -> bool {
+        let mut finished = false;
+        for ev in events {
+            finished |= matches!(ev, StreamEvent::Finished { .. });
+            self.handle_stream_event(ev);
+        }
+        finished
+    }
+
+    fn handle_stream_event(&mut self, ev: StreamEvent) {
         match ev {
             StreamEvent::SessionId { alias, session_id } => {
                 if let Some(m) = self.room.member_mut(&alias) {
@@ -1726,11 +1817,18 @@ impl App {
                 }
 
                 let merged_tools = if tools.is_empty() { turn.tools } else { tools };
+                // Provider status is authoritative, independent of the reply text.
+                let is_err = error.is_some();
                 let body = if let Some(err) = error {
-                    if final_text.trim().is_empty() {
+                    let partial = if final_text.trim().is_empty() {
+                        turn.text.trim()
+                    } else {
+                        final_text.trim()
+                    };
+                    if partial.is_empty() {
                         format!("[error] {err}")
                     } else {
-                        format!("{}\n\n[error] {}", final_text.trim(), err)
+                        format!("{partial}\n\n[error] {err}")
                     }
                 } else if final_text.trim().is_empty() {
                     "(empty response)".to_string()
@@ -1738,7 +1836,6 @@ impl App {
                     final_text.trim().to_string()
                 };
 
-                let is_err = body.starts_with("[error]");
                 let converged = !is_err && body.to_ascii_uppercase().contains("[CONVERGED]");
 
                 let new_seq = self.room.push_message(
@@ -1764,6 +1861,15 @@ impl App {
                     return;
                 }
 
+                if self.stop == StopState::AfterSpeaker {
+                    self.stop = StopState::Running;
+                    self.status_notice = Some(if is_err {
+                        "Discussion stopped. The last reply failed.".into()
+                    } else {
+                        "Discussion stopped after the current reply.".into()
+                    });
+                    return;
+                }
                 if self.auto_discussion.is_some() {
                     if is_err {
                         let ad = self.auto_discussion.take().unwrap();
@@ -1836,7 +1942,7 @@ impl App {
                 if has_unread {
                     self.auto_discussion = Some(ad);
                     self.status_notice = Some(format!(
-                        "Autonomous discussion Round {r}/{t} — type to interject, Esc to stop"
+                        "Autonomous discussion Round {r}/{t} — type to interject, Esc to finish after this reply"
                     ));
                     self.spawn_member_turn(
                         &next_alias,
@@ -1866,10 +1972,10 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn test_app() -> App {
+    pub(crate) fn test_app() -> App {
         let dir = std::env::temp_dir().join(format!("mbs_app_{}", uuid::Uuid::new_v4()));
         let store = RoomStore::new(dir).unwrap();
         let room = Room::new(
@@ -1884,6 +1990,196 @@ mod tests {
         let (stx, _) = mpsc::unbounded_channel();
         let (mtx, _) = mpsc::unbounded_channel();
         App::new(store, room, etx, stx, mtx)
+    }
+
+    fn discussion() -> (App, oneshot::Receiver<()>) {
+        let mut app = test_app();
+        let seq = app.room.push_message(
+            "You".into(),
+            None,
+            "topic".into(),
+            vec![],
+            MessageTarget::Discuss,
+            false,
+        );
+        app.auto_discussion = Some(AutoDiscussion {
+            current_round: 1,
+            total_rounds: 3,
+            order: vec!["codex".into(), "agy".into()],
+            queue: VecDeque::from(["agy".into()]),
+            converged_in_round: 0,
+        });
+        let (tx, rx) = oneshot::channel();
+        app.cancel_txs.insert("codex".into(), tx);
+        app.active_turns.insert(
+            "codex".into(),
+            ActiveTurn {
+                alias: "codex".into(),
+                provider: ProviderKind::Codex,
+                text: "draft".into(),
+                status: "replying".into(),
+                tools: vec![],
+                sent_seqs: vec![seq],
+                target: MessageTarget::Discuss,
+            },
+        );
+        (app, rx)
+    }
+
+    fn finish(text: &str, error: Option<&str>) -> StreamEvent {
+        StreamEvent::Finished {
+            alias: "codex".into(),
+            final_text: text.into(),
+            session_id: Some("session".into()),
+            tools: vec![],
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn first_esc_finishes_only_this_speaker_and_syncs_the_reply() {
+        let (mut app, mut rx) = discussion();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(app.auto_discussion.is_none() && app.is_busy());
+        assert_eq!(app.stop, StopState::AfterSpeaker);
+        app.handle_stream_event(finish("[error] is a literal example", None));
+        assert!(!app.is_busy());
+        assert_eq!(app.stop, StopState::Running);
+        let room = app.store.load(&app.room.id).unwrap();
+        assert!(!room.messages[1].is_error);
+        assert_eq!(room.member("codex").unwrap().seen_seqs.len(), 2);
+        assert_eq!(room.unread_for(room.member("agy").unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn second_stop_interrupts_and_excludes_partial_reply_from_peer_context() {
+        let (mut app, mut rx) = discussion();
+        app.handle_slash_command("/stop");
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Ok(()));
+        app.handle_stream_event(finish("partial [CONVERGED]", Some("cancelled by user")));
+        let room = app.store.load(&app.room.id).unwrap();
+        let draft = &room.messages[1];
+        assert!(draft.is_error && draft.text.contains("partial"));
+        let codex = room.member("codex").unwrap();
+        assert_eq!(codex.session_id.as_deref(), Some("session"));
+        assert!(codex.seen_seqs.is_empty() && !codex.introduced);
+        let (prompt, seqs) = build_incremental_prompt(
+            &room,
+            room.member("agy").unwrap(),
+            PromptContext::Discuss { round: 1, total: 3 },
+        )
+        .unwrap();
+        assert_eq!(seqs, vec![1]);
+        assert!(!prompt.contains("partial"));
+        assert!(prompt.contains("initial take"));
+        assert!(!app.is_busy());
+    }
+
+    #[test]
+    fn provider_error_stops_discussion_even_after_streaming_text() {
+        let (mut app, _) = discussion();
+        app.handle_stream_event(finish("", Some("read error")));
+        assert!(!app.is_busy());
+        let msg = &app.room.messages[1];
+        assert!(msg.is_error && msg.text.contains("draft"));
+        assert!(app.status_notice.unwrap().contains("error"));
+    }
+
+    #[test]
+    fn ordinary_turn_still_cancels_on_first_escape() {
+        let (mut app, mut rx) = discussion();
+        app.auto_discussion = None;
+        app.active_turns.get_mut("codex").unwrap().target = MessageTarget::All;
+        app.pending_seq_queue
+            .push_back(("agy".into(), MessageTarget::All));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(app.pending_seq_queue.is_empty());
+    }
+
+    #[test]
+    fn quit_accepts_normal_completion_before_timeout() {
+        let (mut app, mut rx) = discussion();
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(!app.ready_to_quit(Instant::now()));
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(app.auto_discussion.is_none());
+        app.handle_stream_event(finish("complete", None));
+        assert!(app.ready_to_quit(Instant::now()));
+        app.finish_exit().unwrap();
+        let room = app.store.load(&app.room.id).unwrap();
+        assert_eq!(room.messages.len(), 2);
+        assert!(!room.messages[1].is_error);
+    }
+
+    #[test]
+    fn quit_timeout_cancels_then_saves_draft_even_without_finished_event() {
+        let (mut app, mut rx) = discussion();
+        app.handle_stream_event(StreamEvent::SessionId {
+            alias: "codex".into(),
+            session_id: "native".into(),
+        });
+        app.handle_slash_command("/quit");
+        let timeout = Instant::now() + QUIT_GRACE;
+        assert!(!app.ready_to_quit(timeout));
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(app.ready_to_quit(timeout + CANCEL_GRACE));
+        app.finish_exit().unwrap();
+        let room = app.store.load(&app.room.id).unwrap();
+        assert!(room.messages[1].is_error && room.messages[1].text.contains("draft"));
+        assert_eq!(
+            room.member("codex").unwrap().session_id.as_deref(),
+            Some("native")
+        );
+    }
+
+    #[test]
+    fn stream_batch_keeps_updates_after_another_agent_finishes() {
+        let mut app = test_app();
+        for member in &app.room.members {
+            app.active_turns.insert(
+                member.alias.clone(),
+                ActiveTurn {
+                    alias: member.alias.clone(),
+                    provider: member.provider,
+                    text: String::new(),
+                    status: String::new(),
+                    tools: vec![],
+                    sent_seqs: vec![],
+                    target: MessageTarget::All,
+                },
+            );
+        }
+        let delta = |s: &str| StreamEvent::TextDelta {
+            alias: "agy".into(),
+            delta: s.into(),
+        };
+        assert!(!app.handle_stream_batch([delta("one"), delta("two")]));
+        assert_eq!(app.active_turns["agy"].text, "onetwo");
+        assert!(app.handle_stream_batch([
+            StreamEvent::TextReplace {
+                alias: "agy".into(),
+                text: "new".into()
+            },
+            StreamEvent::Finished {
+                alias: "codex".into(),
+                final_text: "done".into(),
+                session_id: None,
+                tools: vec![],
+                error: None,
+            },
+            delta(" text"),
+        ]));
+        assert_eq!(app.active_turns["agy"].text, "new text");
+        assert_eq!(app.room.messages[0].text, "done");
     }
 
     #[test]

@@ -34,6 +34,10 @@ use std::io;
 use std::process::Command as StdCommand;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::{self, Instant, MissedTickBehavior};
+
+const STREAM_FRAME: Duration = Duration::from_millis(33);
+const STREAM_BATCH: usize = 128;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -416,9 +420,12 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut term_events = EventStream::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    let mut history = ui::TranscriptCache::default();
+    let mut ticker = time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut events = Vec::with_capacity(STREAM_BATCH);
 
-    let run_res: Result<()> = loop {
+    let run_res: Result<()> = 'run: loop {
         // Handle interactive CLI handoff (/handoff <alias>) by cleanly suspending TUI.
         if let Some(req) = app.pending_handoff.take() {
             drop(term_events);
@@ -443,46 +450,58 @@ async fn main() -> Result<()> {
             term_events = EventStream::new();
         }
 
-        terminal.draw(|f| ui::render(f, &app))?;
-
-        if app.should_quit {
+        let stream_deadline = Instant::now() + STREAM_FRAME;
+        if let Err(e) = terminal.draw(|f| ui::render(f, &app, &mut history)) {
+            break Err(e.into());
+        }
+        if app.ready_to_quit(Instant::now()) {
             break Ok(());
         }
 
-        tokio::select! {
-            _ = ticker.tick() => {
-                app.on_tick();
-            }
-            Some(ev) = event_rx.recv() => {
-                app.handle_stream_event(ev);
-            }
-            Some(list) = sessions_rx.recv() => {
-                app.set_discovered_sessions(list);
-            }
-            Some((provider, list)) = models_rx.recv() => {
-                app.set_discovered_models(provider, list);
-            }
-            maybe_term = term_events.next() => {
-                match maybe_term {
-                    Some(Ok(Event::Key(key))) => {
-                        if key.kind != KeyEventKind::Release {
+        // Wait for a visible change. Never postpone the deadline when another
+        // chunk arrives, or a continuous stream could starve the renderer.
+        let mut stream_dirty = false;
+        loop {
+            tokio::select! {
+                _ = ticker.tick(), if !app.active_turns.is_empty() => app.on_tick(),
+                _ = time::sleep_until(stream_deadline), if stream_dirty => {}
+                count = event_rx.recv_many(&mut events, STREAM_BATCH) => {
+                    if count == 0 {
+                        break 'run Ok(());
+                    }
+                    // Bound each batch so keyboard input and cancellation get a turn.
+                    let finished = app.handle_stream_batch(events.drain(..));
+                    if !finished && Instant::now() < stream_deadline {
+                        stream_dirty = true;
+                        continue;
+                    }
+                }
+                Some(list) = sessions_rx.recv() => app.set_discovered_sessions(list),
+                Some((provider, list)) = models_rx.recv() => {
+                    app.set_discovered_models(provider, list);
+                }
+                maybe_term = term_events.next() => {
+                    match maybe_term {
+                        Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                             app.handle_key(key);
                         }
+                        Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
+                            MouseEventKind::ScrollUp => app.scroll_up(3),
+                            MouseEventKind::ScrollDown => app.scroll_down(3),
+                            _ => continue,
+                        },
+                        Some(Ok(Event::Resize(_, _))) => {}
+                        Some(Err(e)) => break 'run Err(e.into()),
+                        None => break 'run Ok(()),
+                        _ => continue,
                     }
-                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                        MouseEventKind::ScrollUp => app.scroll_up(3),
-                        MouseEventKind::ScrollDown => app.scroll_down(3),
-                        _ => {}
-                    },
-                    Some(Ok(Event::Resize(_, _))) => {}
-                    Some(Err(e)) => break Err(e.into()),
-                    None => break Ok(()),
-                    _ => {}
                 }
             }
+            break;
         }
     };
 
+    let saved = app.finish_exit();
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -491,7 +510,7 @@ async fn main() -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
-    let _ = app.save_now();
+    saved?;
     print_exit_summary(&app.room);
 
     run_res

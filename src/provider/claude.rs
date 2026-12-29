@@ -183,26 +183,14 @@ pub async fn run(
         }
     }
 
-    let status = child.wait().await;
-    let stderr_text = stderr_handle.await.unwrap_or_default();
+    let exit_error =
+        super::wait_for_exit(req.provider, &mut child, stderr_handle, &mut cancel_rx).await;
+    turn_error = turn_error.or(exit_error);
     let final_text = result_text
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(accumulated)
         .trim()
         .to_string();
-
-    if turn_error.is_none() {
-        if let Ok(st) = status {
-            if !st.success() && final_text.is_empty() {
-                let detail = stderr_text
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("non-zero exit");
-                turn_error = Some(format!("claude exited ({}): {}", st, detail));
-            }
-        }
-    }
 
     let _ = tx.send(StreamEvent::Finished {
         alias: req.alias,

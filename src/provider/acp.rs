@@ -334,6 +334,9 @@ pub async fn run(
     )
     .await
     {
+        Ok(result) if result.get("stopReason").and_then(Value::as_str) == Some("cancelled") => {
+            Some("cancelled by agent".into())
+        }
         Ok(_) => None,
         Err(e) if e == "cancelled by user" => {
             let _ = send_rpc(

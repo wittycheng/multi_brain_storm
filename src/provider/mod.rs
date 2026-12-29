@@ -87,13 +87,10 @@ pub fn build_incremental_prompt(
     match ctx {
         PromptContext::Normal => {}
         PromptContext::Discuss { round, total } => {
-            let has_peer_reply = unread
+            let has_peer_reply = room
+                .messages
                 .iter()
-                .any(|m| m.provider.is_some() && m.sender != member.alias)
-                || room
-                    .messages
-                    .iter()
-                    .any(|m| m.provider.is_some() && m.sender != member.alias);
+                .any(|m| !m.is_error && m.provider.is_some() && m.sender != member.alias);
             if !has_peer_reply {
                 parts.push(
                     "[Discussion round]: Present your concise initial take on the topic above so the other participant(s) can review and respond."
@@ -125,6 +122,33 @@ pub fn build_incremental_prompt(
     }
 
     Some((parts.join("\n\n"), seqs))
+}
+
+/// A CLI can fail after streaming text, or close stdout before it exits.
+/// Keep cancellation available until the process and stderr reader finish.
+async fn wait_for_exit(
+    provider: ProviderKind,
+    child: &mut tokio::process::Child,
+    stderr: tokio::task::JoinHandle<String>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Option<String> {
+    tokio::select! {
+        _ = cancel_rx => {
+            let _ = child.kill().await;
+            Some("cancelled by user".into())
+        }
+        (status, stderr) = async { (child.wait().await, stderr.await.unwrap_or_default()) } => {
+            match status {
+                Ok(st) if st.success() => None,
+                Ok(st) => {
+                    let detail = stderr.lines().rev().find(|l| !l.trim().is_empty())
+                        .unwrap_or("non-zero exit");
+                    Some(format!("{provider} exited ({st}): {detail}"))
+                }
+                Err(e) => Some(format!("failed to wait for {provider}: {e}")),
+            }
+        }
+    }
 }
 
 pub async fn execute_turn(

@@ -1,6 +1,6 @@
 use crate::app::{App, DispatchMode, Modal};
-use crate::markdown::render_markdown;
-use crate::model::{MessageTarget, PermissionMode, ProviderKind};
+use crate::markdown::{render_markdown, MathMode};
+use crate::model::{Message, MessageTarget, PermissionMode, ProviderKind};
 use crate::sessions::same_dir;
 use chrono::Local;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -12,7 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub fn render(f: &mut Frame, app: &App) {
+pub fn render(f: &mut Frame, app: &App, history: &mut TranscriptCache) {
     let area = f.area();
     let input_height = compute_input_height(&app.input, area.width).clamp(3, 7);
 
@@ -27,7 +27,7 @@ pub fn render(f: &mut Frame, app: &App) {
         .split(area);
 
     render_header(f, app, chunks[0]);
-    render_transcript(f, app, chunks[1]);
+    render_transcript(f, app, chunks[1], history);
     render_status_bar(f, app, chunks[2]);
     render_input(f, app, chunks[3]);
 
@@ -213,29 +213,125 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(p, area);
 }
 
-fn append_system_notes_for(
-    lines: &mut Vec<Line<'static>>,
-    notes: &[(usize, String)],
-    after_seq: usize,
-    width: usize,
-) {
-    for (seq, note) in notes {
-        if *seq != after_seq {
-            continue;
+/// Messages and notes are append-only until App::replace_room. Keep one layout
+/// for the current room and width, independent of scrolling and live turns.
+#[derive(Default)]
+pub struct TranscriptCache {
+    key: Option<(u64, usize, MathMode)>,
+    messages: usize,
+    notes: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl TranscriptCache {
+    fn sync(&mut self, app: &App, width: usize) {
+        let key = (app.room_generation, width, app.math_mode);
+        if self.key != Some(key) {
+            *self = Self {
+                key: Some(key),
+                ..Self::default()
+            };
         }
-        for raw_line in note.lines() {
-            for wrapped in wrap_text(raw_line, width.saturating_sub(2)) {
-                lines.push(Line::from(Span::styled(
-                    format!("  {wrapped}"),
-                    Style::default().fg(Color::Yellow),
-                )));
+
+        // A note can arrive after its message was already cached. Merge just
+        // the new suffixes, including notes anchored before the first message.
+        let mut notes = app.system_notes[self.notes..].iter().peekable();
+        for msg in &app.room.messages[self.messages..] {
+            while let Some((_, note)) = notes.next_if(|(seq, _)| *seq < msg.seq) {
+                append_note(&mut self.lines, note, width);
             }
+            append_message(&mut self.lines, msg, width, app.math_mode);
         }
-        lines.push(Line::raw(""));
+        for (_, note) in notes {
+            append_note(&mut self.lines, note, width);
+        }
+        self.messages = app.room.messages.len();
+        self.notes = app.system_notes.len();
     }
 }
 
-fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
+fn append_note(lines: &mut Vec<Line<'static>>, note: &str, width: usize) {
+    for raw_line in note.lines() {
+        for wrapped in wrap_text(raw_line, width.saturating_sub(2)) {
+            lines.push(Line::from(Span::styled(
+                format!("  {wrapped}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+    lines.push(Line::raw(""));
+}
+
+fn append_message(
+    lines: &mut Vec<Line<'static>>,
+    msg: &Message,
+    width: usize,
+    math_mode: MathMode,
+) {
+    let color = if msg.is_error {
+        Color::LightRed
+    } else {
+        provider_color(msg.provider)
+    };
+    let ts = msg
+        .timestamp
+        .with_timezone(&Local)
+        .format("%H:%M:%S")
+        .to_string();
+    let target_tag = match &msg.target {
+        MessageTarget::All => String::new(),
+        MessageTarget::Member(alias) if msg.sender == "You" => format!(" → @{alias}"),
+        MessageTarget::Members(list) if msg.sender == "You" => {
+            let m = list
+                .iter()
+                .map(|a| format!("@{a}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(" → {m}")
+        }
+        MessageTarget::Discuss if msg.sender == "You" => " [discuss]".to_string(),
+        MessageTarget::Exec { alias, permission } if msg.sender == "You" => {
+            format!(" → exec @{alias} [{}]", permission.badge())
+        }
+        MessageTarget::Exec { permission, .. } => format!(" [exec {}]", permission.badge()),
+        _ => String::new(),
+    };
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", msg.sender),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{ts}{target_tag}"),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+
+    if !msg.tools.is_empty() {
+        let summary = msg.tools.join(" · ");
+        for wrapped in wrap_text(&format!("↳ {summary}"), width.saturating_sub(2)) {
+            lines.push(Line::from(Span::styled(
+                format!("  {wrapped}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
+    if msg.is_error {
+        for wrapped in wrap_text(&msg.text, width.saturating_sub(2)) {
+            lines.push(Line::from(Span::styled(
+                format!("  {wrapped}"),
+                Style::default().fg(Color::LightRed),
+            )));
+        }
+    } else {
+        lines.extend(render_markdown(&msg.text, width, "  ", math_mode));
+    }
+    lines.push(Line::raw(""));
+}
+
+fn render_transcript(f: &mut Frame, app: &App, area: Rect, history: &mut TranscriptCache) {
     // Reserve a 3-column right margin so CJK / ambiguous-width glyphs never clip at edge.
     let width = area.width.saturating_sub(3).max(16) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -268,75 +364,7 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
         )));
     }
 
-    // System notes recorded before the first message (after_seq == 0)
-    append_system_notes_for(&mut lines, &app.system_notes, 0, width);
-
-    for msg in &app.room.messages {
-        let color = if msg.is_error {
-            Color::LightRed
-        } else {
-            provider_color(msg.provider)
-        };
-        let ts = msg
-            .timestamp
-            .with_timezone(&Local)
-            .format("%H:%M:%S")
-            .to_string();
-        let target_tag = match &msg.target {
-            MessageTarget::All => String::new(),
-            MessageTarget::Member(alias) if msg.sender == "You" => format!(" → @{alias}"),
-            MessageTarget::Members(list) if msg.sender == "You" => {
-                let m = list
-                    .iter()
-                    .map(|a| format!("@{a}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!(" → {m}")
-            }
-            MessageTarget::Discuss if msg.sender == "You" => " [discuss]".to_string(),
-            MessageTarget::Exec { alias, permission } if msg.sender == "You" => {
-                format!(" → exec @{alias} [{}]", permission.badge())
-            }
-            MessageTarget::Exec { permission, .. } => format!(" [exec {}]", permission.badge()),
-            _ => String::new(),
-        };
-
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} ", msg.sender),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{ts}{target_tag}"),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
-
-        if !msg.tools.is_empty() {
-            let summary = msg.tools.join(" · ");
-            for wrapped in wrap_text(&format!("↳ {summary}"), width.saturating_sub(2)) {
-                lines.push(Line::from(Span::styled(
-                    format!("  {wrapped}"),
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
-        }
-
-        if msg.is_error {
-            for wrapped in wrap_text(&msg.text, width.saturating_sub(2)) {
-                lines.push(Line::from(Span::styled(
-                    format!("  {wrapped}"),
-                    Style::default().fg(Color::LightRed),
-                )));
-            }
-        } else {
-            lines.extend(render_markdown(&msg.text, width, "  ", app.math_mode));
-        }
-        lines.push(Line::raw(""));
-
-        // Interleave any system notes recorded immediately after this message.
-        append_system_notes_for(&mut lines, &app.system_notes, msg.seq, width);
-    }
+    history.sync(app, width);
 
     let spinner = SPINNER[app.tick % SPINNER.len()];
     for member in &app.room.members {
@@ -365,21 +393,27 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let total_lines = lines.len() as u16;
-    let viewport_h = area.height;
-    let max_scroll = total_lines.saturating_sub(viewport_h);
-    let scroll_y = if app.auto_scroll {
+    let height = usize::from(area.height);
+    let max_scroll = (history.lines.len() + lines.len()).saturating_sub(height);
+    let start = if app.auto_scroll {
         max_scroll
     } else {
-        max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll))
+        max_scroll.saturating_sub(usize::from(app.scroll_from_bottom))
     };
 
-    let p = Paragraph::new(lines).scroll((scroll_y, 0));
+    // Only materialize the viewport, even for histories over 65,535 lines.
+    let visible: Vec<_> = history.lines[start.min(history.lines.len())..]
+        .iter()
+        .chain(lines.iter().skip(start.saturating_sub(history.lines.len())))
+        .take(height)
+        .cloned()
+        .collect();
+    let p = Paragraph::new(visible);
     f.render_widget(p, area);
 }
 
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let line = if let Some(notice) = &app.status_notice {
+    let line = if let Some(notice) = app.stop_hint().or(app.status_notice.as_deref()) {
         Line::from(Span::styled(
             format!(" {notice}"),
             Style::default().fg(Color::Yellow),
@@ -387,7 +421,7 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     } else if let Some(ad) = &app.auto_discussion {
         Line::from(Span::styled(
             format!(
-                " Autonomous discussion Round {}/{} · type & Enter to interject · Esc stop · PgUp/PgDn scroll",
+                " Autonomous discussion Round {}/{} · type & Enter to interject · Esc finish after reply · PgUp/PgDn scroll",
                 ad.current_round, ad.total_rounds
             ),
             Style::default().fg(Color::Cyan),
@@ -426,8 +460,10 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
     let full_w = inner.width.max(4) as usize;
 
     if app.input.is_empty() {
-        let hint = if app.auto_discussion.is_some() {
-            "Type to interject into ongoing discussion, or Esc to stop..."
+        let hint = if app.stop_hint().is_some() {
+            ""
+        } else if app.auto_discussion.is_some() {
+            "Type to interject. Esc to finish this reply, Esc again to interrupt."
         } else {
             "Ask everyone, @codex / @agy, /discuss 3, /exec codex <task>, or /handoff codex..."
         };
@@ -856,7 +892,8 @@ fn render_help_modal(f: &mut Frame, area: Rect) {
         Line::raw("  <text>                        Send to all members (or interject during /discuss)"),
         Line::raw("  @codex ... / @codex @agy ...  Address one or multiple specific members"),
         Line::raw("  /discuss [N] [topic]  (/d)    Run N alternating rounds (stops on [CONVERGED])"),
-        Line::raw("  /stop  (or Esc)               Stop active turn / autonomous discussion"),
+        Line::raw("  /stop  (or Esc)               In /discuss, finish this reply. Repeat at the prompt to cancel."),
+        Line::raw("  Ctrl+C                        Cancel immediately, or quit if idle"),
         Line::raw("  /mode [par|seq]               Toggle parallel vs sequential replies"),
         Line::raw(""),
         Line::from(Span::styled(
@@ -889,7 +926,7 @@ fn render_help_modal(f: &mut Frame, area: Rect) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::raw("  Enter send · Shift+Enter / Ctrl+J newline · PgUp/PgDn or Wheel scroll · Ctrl+Q quit"),
+        Line::raw("  Enter send · Shift+Enter / Ctrl+J newline · PgUp/PgDn or Wheel scroll · Ctrl+Q save & quit"),
     ];
 
     let p = Paragraph::new(text).block(
@@ -1000,6 +1037,113 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::app::tests::test_app;
+
+    fn message(app: &mut App, text: &str) {
+        app.room.push_message(
+            "You".into(),
+            None,
+            text.into(),
+            vec![],
+            MessageTarget::All,
+            false,
+        );
+    }
+
+    #[test]
+    fn incremental_history_preserves_note_order_and_matches_full_layout() {
+        let mut app = test_app();
+        let mut cache = TranscriptCache::default();
+        app.push_system_note("start".into());
+        message(&mut app, "first");
+        cache.sync(&app, 60);
+        let prefix = cache.lines.clone();
+        app.push_system_note("late".into());
+        message(&mut app, "**second**");
+        app.push_system_note("end".into());
+        cache.sync(&app, 60);
+        cache.sync(&app, 60);
+        assert!(cache.lines.starts_with(&prefix));
+        let mut fresh = TranscriptCache::default();
+        fresh.sync(&app, 60);
+        assert_eq!(cache.lines, fresh.lines);
+        let text = cache.lines.iter().map(Line::to_string).collect::<String>();
+        assert!(text.find("late").unwrap() < text.find("second").unwrap());
+        assert!(text.find("second").unwrap() < text.find("end").unwrap());
+    }
+
+    #[test]
+    fn history_reflows_on_width_math_mode_and_same_room_reload() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        let mut cache = TranscriptCache::default();
+        message(
+            &mut app,
+            r"中文 $\theta$ with enough words to wrap on a narrow screen",
+        );
+        cache.sync(&app, 80);
+        assert!(cache.lines[1].to_string().contains('θ'));
+        let wide = cache.lines.len();
+        cache.sync(&app, 20);
+        assert!(cache.lines.len() > wide);
+        app.math_mode = MathMode::Raw;
+        cache.sync(&app, 20);
+        assert!(cache.lines[1].to_string().contains(r"\theta"));
+
+        let mut snapshot = app.room.clone();
+        snapshot.messages[0].text = "reloaded".into();
+        app.saved_rooms.push(snapshot);
+        app.modal = Modal::Rooms { selected: 0 };
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        cache.sync(&app, 20);
+        assert_eq!(cache.lines[1].to_string().trim(), "reloaded");
+    }
+
+    #[test]
+    fn scroll_selects_visible_rows_across_cached_and_live_lines() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = test_app();
+        message(&mut app, "old");
+        app.active_turns.insert(
+            "codex".into(),
+            crate::app::ActiveTurn {
+                alias: "codex".into(),
+                provider: ProviderKind::Codex,
+                text: "new".into(),
+                status: "replying".into(),
+                tools: vec![],
+                sent_seqs: vec![],
+                target: MessageTarget::All,
+            },
+        );
+        let mut cache = TranscriptCache::default();
+        let mut terminal = Terminal::new(TestBackend::new(60, 5)).unwrap();
+        let mut rows = |app: &App| {
+            let frame = terminal
+                .draw(|f| render_transcript(f, app, f.area(), &mut cache))
+                .unwrap();
+            frame
+                .buffer
+                .content
+                .chunks(60)
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let bottom = rows(&app);
+        assert_eq!(bottom[0], "old");
+        assert_eq!(bottom[3], "new");
+        app.scroll_up(1);
+        assert_eq!(rows(&app)[1], "old");
+        app.scroll_down(1);
+        assert_eq!(rows(&app), bottom);
+    }
 
     #[test]
     fn cjk_input_layout_tracks_wide_cursor_accurately() {
