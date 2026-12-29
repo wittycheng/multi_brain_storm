@@ -1,4 +1,5 @@
 mod blind;
+mod memory;
 use crate::markdown::MathMode;
 use crate::model::{
     DiscoveredSession, HandoffRequest, Member, MessageTarget, PermissionMode, ProviderKind, Room,
@@ -79,6 +80,7 @@ pub enum Modal {
 
 pub struct App {
     pub store: RoomStore,
+    memory: memory::RoomMemory,
     pub providers: crate::provider::Pool,
     pub workers: Option<crate::remote::Workers>,
     pub connected: bool,
@@ -126,6 +128,7 @@ impl App {
     ) -> Self {
         Self {
             store,
+            memory: Default::default(),
             providers: Default::default(),
             workers: None,
             connected: false,
@@ -160,6 +163,7 @@ impl App {
 
     fn replace_room(&mut self, room: Room) {
         self.room = room;
+        self.memory = Default::default();
         self.room_generation = self.room_generation.wrapping_add(1);
         self.system_notes.clear();
         self.scroll_to_bottom();
@@ -877,6 +881,21 @@ impl App {
         if raw.is_empty() {
             return;
         }
+        let cmd = raw.split_whitespace().next().unwrap_or("");
+        let starts_task = !cmd.starts_with('/')
+            || matches!(
+                cmd,
+                "/discuss" | "/auto" | "/d" | "/blind" | "/exec" | "/run" | "/handoff" | "/takeover"
+            );
+        if !self.is_busy() && starts_task {
+            match self.store.load_memory(&self.room.id) {
+                Ok(text) => self.memory.refresh(text),
+                Err(e) => {
+                    self.status_notice = Some(format!("Cannot load room memory: {e:#}"));
+                    return;
+                }
+            }
+        }
         self.history.push(raw.clone());
         self.history_idx = None;
         self.input.clear();
@@ -991,6 +1010,13 @@ impl App {
             return;
         }
         match cmd {
+            "/memory" | "/remember" | "/forget" => {
+                self.status_notice = Some(match self.memory_command(raw) {
+                    Ok(text) if text.contains('\n') => "Room memory shown above.".into(),
+                    Ok(text) => text,
+                    Err(e) => format!("{e:#}"),
+                });
+            }
             "/blind" => self.start_blind(&raw[cmd.len()..]),
             "/quit" | "/q" | "/exit" => self.request_quit(),
             "/help" | "/h" => {
@@ -1468,9 +1494,10 @@ impl App {
             );
         }
 
-        let initial_prompt = if let Some((prompt, seqs)) =
+        let initial_prompt = if let Some((mut prompt, seqs)) =
             build_incremental_prompt(&self.room, &member, PromptContext::Handoff)
         {
+            self.memory.prepend(&member, &mut prompt);
             if let Some(m) = self.room.member_mut(&member.alias) {
                 m.seen_seqs.extend(seqs);
                 m.introduced = true;
@@ -1650,10 +1677,11 @@ impl App {
         let Some(member) = self.room.member(alias).cloned() else {
             return;
         };
-        let Some((prompt, sent_seqs)) = build_incremental_prompt(&self.room, &member, ctx) else {
+        let Some((mut prompt, sent_seqs)) = build_incremental_prompt(&self.room, &member, ctx) else {
             return;
         };
 
+        self.memory.prepend(&member, &mut prompt);
         let permission = perm_override.unwrap_or_else(|| self.room.effective_permission(&member));
 
         let req = TurnRequest {
@@ -1893,6 +1921,7 @@ impl App {
                         m.seen_seqs.extend(turn.sent_seqs);
                         m.seen_seqs.insert(new_seq);
                         m.introduced = true;
+                        self.memory.delivered(m);
                     }
                 }
 

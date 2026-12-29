@@ -305,7 +305,7 @@ fn append_message(
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{ts}{target_tag}"),
+            format!("{ts}  #{}{target_tag}", msg.seq),
             Style::default().fg(Color::DarkGray),
         ),
     ]));
@@ -900,6 +900,8 @@ fn render_help_modal(f: &mut Frame, area: Rect, connected: bool) {
         vec![
             Line::styled(" Server room", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Line::raw("  <text> or @alias <text>      Ask everyone or selected members"),
+            Line::raw("  /memory [init|path]          Read or locate this room's AGENTS.md"),
+            Line::raw("  /remember <text or #seq>     Save a note. /forget <line> removes one."),
             Line::raw("  /blind [N] <topic>           Independent answers, then peer review (default 2 rounds)"),
             Line::raw("  /discuss [N] [topic]         Alternate speakers. Type to interject."),
             Line::raw("  Esc or /stop                 Finish this discussion reply. Repeat to interrupt."),
@@ -927,6 +929,8 @@ fn render_help_modal(f: &mut Frame, area: Rect, connected: bool) {
             )),
             Line::raw("  <text>                        Send to all members (or interject during /discuss)"),
             Line::raw("  @codex ... / @codex @agy ...  Address one or multiple specific members"),
+            Line::raw("  /memory [init|path]          Read or locate this room's AGENTS.md"),
+            Line::raw("  /remember <text or #seq>     Save a note. /forget <line> removes one."),
             Line::raw("  /blind [N] <topic>           Independent answers, then peer review (default 2 rounds)"),
             Line::raw("  /discuss [N] [topic]  (/d)    Run N alternating rounds (stops on [CONVERGED])"),
             Line::raw("  /stop  (or Esc)               In /discuss, finish this reply. Repeat at the prompt to cancel."),

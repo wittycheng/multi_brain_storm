@@ -47,6 +47,8 @@ When you want two coding agents to debate a design or cross-check each other's w
 - **Safe read-only discussion → single-executor handoff**:
   - Rooms start in `ro` (read-only) by default. Let multiple agents debate freely, then run `/exec codex [mode] <task>` to let one agent execute alone while peers remain read-only, or `/handoff codex` to jump into the native interactive CLI and return to `mbs` with the latest summary synced back automatically.
   - Supports 4 permission levels (`ro`, `workspace`, `auto`, `yolo`) per room or per member (`/perm`), with an automatic sequential guard whenever 2+ members are writable.
+- **[Long-term room memory](docs/room-memory.md)**:
+  - Keep decisions, rules, evidence, rejected ideas and open questions in a room-specific Markdown file. Pin an answer with `/remember evidence #12`, review the file with `/memory`, or edit it directly. All members, including workers, receive the latest notes on their next task.
 - **Blind review**:
   - `/blind What could go wrong with this migration?` asks all members independently, waits for every answer, then sends peers’ answers for a parallel review. Use `/blind 1 <topic>` for independent answers only, or specify up to 20 total rounds. Each round requests read-only access, even in a writable room.
   - You see replies live. Agents receive no same-round answers through MBS. The first round skips earlier unread room messages. Native session history and shared files still exist, so use fresh sessions for independent judgments. Interjections reach the next round. A failure prevents further rounds. Esc finishes the current round, and pressing it again interrupts outstanding work.
@@ -159,6 +161,9 @@ mbs rooms | sessions | models | doctor           # Non-TUI inspection utilities
 | --- | --- |
 | `<message>` | Send to all members (or interject while `/discuss` is running) |
 | `@codex <msg>` / `@codex @agy <msg>` | Address one or multiple specific members |
+| `/memory [show\|init\|path]` | Inspect, create or locate this room’s Markdown memory |
+| `/remember [category] <text or #seq>` | Save a note or pin a successful message |
+| `/forget <line>` | Remove a bullet by its line number in `/memory` |
 | `/blind [N] <topic>` | Independent answers followed by peer review (default 2 total rounds) |
 | `/discuss [N] [topic]` (`/d`) | Run `N` alternating agent-to-agent rounds (default `1`, stops early on `[CONVERGED]`) |
 | `/exec <alias> [ro\|workspace\|auto\|yolo] <task>` (`/run`) | Single-executor task run (defaults to `workspace`) |
@@ -173,7 +178,7 @@ mbs rooms | sessions | models | doctor           # Non-TUI inspection utilities
 | `/add acp [alias --] <cmd...>` | Add any ACP agent dynamically to the room |
 | `/remove <alias>` | Remove a member from the room |
 | `/math` | Toggle rendered Unicode math vs. highlighted raw LaTeX |
-| `/stop` / `Esc` | During `/discuss`, stop after the current speaker. Repeat to interrupt immediately. Outside discussion, cancel immediately. |
+| `/stop` / `Esc` | Stop after the current speaker in `/discuss` or the current round in `/blind`. Repeat to interrupt immediately. Outside discussion, cancel immediately. |
 | `Ctrl+C` | Cancel active turns immediately, or quit if idle |
 | `Ctrl+Q` / `/quit` | Stop scheduling turns, save the room and quit. Allow active replies up to 3 seconds to finish. |
 | `/help` | Open help |

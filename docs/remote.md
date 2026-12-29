@@ -87,6 +87,7 @@ mbs server --agent-idle-secs 0
 | Switch rooms | `/rooms`, then arrows and Enter, or `/switch ID` |
 | Create a room | `/new` or `/new codex,review=agy@mac` |
 | Show workers | `/workers` |
+| [Room memory](room-memory.md) | `/memory`, `/remember decision <text>`, `/forget <line>` |
 | Independent answers, then peer review | `/blind [N] <topic>` (default 2 total rounds) |
 | Ask or interject | Type a message and press Enter |
 | Start alternating rounds | `/discuss 3 topic` |
@@ -120,6 +121,7 @@ Under `$MBS_HOME/server/rooms/` each room can have three files.
 
 - `ID.json` holds the original history for rooms created by an older server. The current server leaves this file intact.
 - `ID.jsonl` contains newly appended messages. Each line holds one complete transcript entry, including error flags for interrupted replies.
+- `ID.AGENTS.md` holds optional, human-curated long-term notes. Include this file when moving a room.
 - `ID.state` stores room metadata, native session bindings, compressed delivery ranges, and the committed length of the message log. The server flushes new messages before replacing this file atomically. After a failed write it ignores any extra bytes past the committed length and replaces them on the next append.
 
 Stop the server before copying a backup. Keep the whole directory together. Older binaries only read the original JSON and cannot see changes stored by this version. Standalone rooms keep their original JSON format.

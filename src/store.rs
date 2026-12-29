@@ -1,3 +1,4 @@
+mod memory;
 mod journal;
 use crate::model::Room;
 use anyhow::{Context, Result};

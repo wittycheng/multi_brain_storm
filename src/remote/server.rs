@@ -92,6 +92,16 @@ impl Live {
             Vec::new()
         };
         match cmd {
+            "/memory" | "/remember" | "/forget" => {
+                let result = app.memory_command(line)?;
+                app.status_notice = Some(if result.contains('\n') {
+                    "Room memory shown above.".into()
+                } else {
+                    result.clone()
+                });
+                self.updates.send_replace(());
+                return Ok(result);
+            }
             "/interrupt" => {
                 app.cancel_all_turns();
                 app.status_notice = Some("Cancellation requested.".into());
@@ -152,10 +162,10 @@ impl Live {
                 app.input = line.into();
                 app.submit_input();
                 app.history.clear();
+                let rejected = !app.input.is_empty();
                 app.input.clear();
-                if (!cmd.starts_with('/') || matches!(cmd, "/blind" | "/exec" | "/run"))
-                    && app.room.messages.len() == before
-                {
+                let expects_message = !cmd.starts_with('/') || matches!(cmd, "/blind" | "/exec" | "/run");
+                if rejected || (expects_message && app.room.messages.len() == before) {
                     bail!(
                         "{}",
                         app.status_notice
