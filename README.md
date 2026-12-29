@@ -8,9 +8,7 @@ A lightweight, single-binary Rust terminal TUI for **human + multi-AI collaborat
 
 No web server. No Node/Python runtime. No Docker. No SQLite wrapper locking your history. Just drop one ~2 MB static binary onto your laptop or remote SSH/HPC cluster inside `tmux`.
 
-<!-- Uncomment once docs/demo.gif is added:
 ![mbs terminal demo](docs/demo.gif)
--->
 
 ---
 
