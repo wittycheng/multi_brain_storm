@@ -296,23 +296,47 @@ fn render_display_math(
     }
 }
 
-/// Normalize common LaTeX idioms (`\|`, `\mathrm`, `\mathbf`, `\operatorname`, `\,`, `\;`)
+/// Strip `\left` / `\right` sizing prefixes without corrupting commands like `\leftarrow` or `\rightarrow`.
+fn strip_sizing_commands(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched_len = if input[i..].starts_with("\\left") {
+            Some(5)
+        } else if input[i..].starts_with("\\right") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(len) = matched_len {
+            let next_byte = bytes.get(i + len).copied();
+            let followed_by_letter = next_byte.map(|b| b.is_ascii_alphabetic()).unwrap_or(false);
+            if !followed_by_letter {
+                i += len;
+                if bytes.get(i) == Some(&b'.') {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Normalize common LaTeX idioms (`\|`, `\left`/`\right`, `\,`, `\;`)
 /// before passing to `latex-to-unicode` so ML/CS papers render cleanly.
 fn preprocess_latex(raw: &str) -> String {
-    raw.replace("\\|", "‖")
+    strip_sizing_commands(raw)
+        .replace("\\|", "‖")
         .replace("\\lVert", "‖")
         .replace("\\rVert", "‖")
         .replace("\\Vert", "‖")
-        .replace("\\left|", "|")
-        .replace("\\right|", "|")
-        .replace("\\left(", "(")
-        .replace("\\right)", ")")
-        .replace("\\left[", "[")
-        .replace("\\right]", "]")
-        .replace("\\left\\{", "{")
-        .replace("\\right\\}", "}")
-        .replace("\\left", "")
-        .replace("\\right", "")
+        .replace("\\{", "{")
+        .replace("\\}", "}")
         .replace("\\;", " ")
         .replace("\\,", " ")
         .replace("\\!", "")
@@ -1016,5 +1040,16 @@ mod tests {
         let cur = "花了 $100 和 $200 美元";
         let cur_lines = render_markdown(cur, 80, "  ", MathMode::Unicode);
         assert_eq!(line_text(&cur_lines[0]), "  花了 $100 和 $200 美元");
+    }
+
+    #[test]
+    fn preserves_leftarrow_and_rightarrow_in_latex_math() {
+        let md = r#"Aging: $f(x) \leftarrow \lfloor f(x)/2 \rfloor$, limit $T \rightarrow \infty$, sized $\left(x\right)$."#;
+        let lines = render_markdown(md, 100, "", MathMode::Unicode);
+        let text = line_text(&lines[0]);
+        assert!(text.contains('←'), "expected ← in: {text}");
+        assert!(text.contains('→'), "expected → in: {text}");
+        assert!(text.contains("(x)"), "expected (x) in: {text}");
+        assert!(!text.contains("arrow"), "unexpected mangled arrow in: {text}");
     }
 }

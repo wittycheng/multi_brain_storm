@@ -103,7 +103,7 @@ fn perm_badge_span(perm: PermissionMode) -> Span<'static> {
 
 fn perm_inline_color(perm: PermissionMode) -> Color {
     match perm {
-        PermissionMode::ReadOnly => Color::DarkGray,
+        PermissionMode::ReadOnly => Color::Green,
         PermissionMode::Workspace => Color::Yellow,
         PermissionMode::Auto => Color::LightMagenta,
         PermissionMode::Yolo => Color::LightRed,
@@ -181,12 +181,10 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             format!(" [{}", m.short_session()),
             Style::default().fg(Color::DarkGray),
         ));
-        if eff_perm != app.room.default_permission || eff_perm.is_writable() {
-            member_spans.push(Span::styled(
-                format!(" · {}", eff_perm.badge()),
-                Style::default().fg(perm_inline_color(eff_perm)),
-            ));
-        }
+        member_spans.push(Span::styled(
+            format!(" · {}", eff_perm.badge()),
+            Style::default().fg(perm_inline_color(eff_perm)),
+        ));
         member_spans.push(Span::styled(
             format!("{model_part}]"),
             Style::default().fg(Color::DarkGray),

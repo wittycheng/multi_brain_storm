@@ -80,14 +80,26 @@ pub fn build_incremental_prompt(
         }
     }
 
-    for msg in unread {
+    for msg in &unread {
         parts.push(format!("[{}]: {}", msg.sender, msg.text.trim()));
     }
 
     match ctx {
         PromptContext::Normal => {}
         PromptContext::Discuss { round, total } => {
-            if total > 1 {
+            let has_peer_reply = unread
+                .iter()
+                .any(|m| m.provider.is_some() && m.sender != member.alias)
+                || room
+                    .messages
+                    .iter()
+                    .any(|m| m.provider.is_some() && m.sender != member.alias);
+            if !has_peer_reply {
+                parts.push(
+                    "[Discussion round]: Present your concise initial take on the topic above so the other participant(s) can review and respond."
+                        .to_string(),
+                );
+            } else if total > 1 {
                 parts.push(format!(
                     "[Autonomous discussion round {round}/{total}]: Read the latest message(s) above and respond directly to the other participant(s) — highlight agreements, disagreements, blind spots, or concrete refinements. Keep it concise. If you fully agree and have no new substantive points to add, end your reply with [CONVERGED]."
                 ));
