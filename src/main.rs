@@ -12,7 +12,7 @@ use crate::app::App;
 use crate::model::{HandoffRequest, Member, PermissionMode, ProviderKind, Room};
 use crate::models::discover_models;
 use crate::provider::acp::probe_acp;
-use crate::provider::{execute_turn, TurnRequest};
+use crate::provider::{execute_turn, TurnRequest, DEFAULT_AGENT_IDLE_SECS, MAX_AGENT_IDLE_SECS};
 use crate::sessions::{
     discover_agy_sessions, discover_all_sessions, discover_codex_sessions,
     latest_agy_assistant_message, latest_codex_assistant_message,
@@ -138,8 +138,9 @@ enum Commands {
         /// Number of recent rooms to cache. Open and running rooms stay pinned.
         #[arg(long, default_value_t = 4)]
         cache_rooms: usize,
-        /// Seconds to retain idle read-only Codex/Agy processes. Zero uses one CLI per turn.
-        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(0..=3600))]
+        /// Idle seconds after each read-only Codex/Agy turn (default 55 minutes). Zero disables reuse.
+        #[arg(long, default_value_t = DEFAULT_AGENT_IDLE_SECS,
+              value_parser = clap::value_parser!(u64).range(0..=MAX_AGENT_IDLE_SECS))]
         agent_idle_secs: u64,
     },
     /// Open the local TUI against a server on this machine or an SSH host
@@ -1060,6 +1061,21 @@ fn print_exit_summary(room: &Room) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_agent_idle_default_and_limits() {
+        for (args, expected) in [
+            (vec![], 3300),
+            (vec!["--agent-idle-secs", "0"], 0),
+            (vec!["--agent-idle-secs", "3600"], 3600),
+        ] {
+            let cli = Cli::try_parse_from(["mbs", "server"].into_iter().chain(args)).unwrap();
+            assert!(
+                matches!(cli.command, Some(Commands::Server { agent_idle_secs, .. }) if agent_idle_secs == expected)
+            );
+        }
+        assert!(Cli::try_parse_from(["mbs", "server", "--agent-idle-secs", "3601"]).is_err());
+    }
 
     #[test]
     fn auto_detects_installed_clis_in_priority_order() {

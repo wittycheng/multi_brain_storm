@@ -21,6 +21,10 @@ use tokio::{
 type Events = UnboundedSender<StreamEvent>;
 type Key = (String, String);
 
+pub const DEFAULT_AGENT_IDLE_SECS: u64 = 55 * 60;
+pub const MAX_AGENT_IDLE_SECS: u64 = 60 * 60;
+const MAX_IDLE_AGENTS: usize = 8;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Runtime {
     room: String,
@@ -35,7 +39,10 @@ pub struct Pool {
 
 struct Idle {
     since: Instant,
+    deadline: Instant,
     process: Process,
+    // Removing the entry cancels its sleeper, even on eviction or pool shutdown.
+    _cancel_timer: oneshot::Sender<()>,
 }
 
 impl Pool {
@@ -53,23 +60,57 @@ impl Pool {
         })
     }
 
+    fn checkout(&self, key: &Key) -> Option<Process> {
+        // A busy executor may deliver the timeout late. Never reuse an expired entry.
+        let entry = self.idle.lock().unwrap().remove(key)?;
+        if Instant::now() >= entry.deadline {
+            entry.process.retire();
+            return None;
+        }
+        Some(entry.process)
+    }
+
     fn park(&self, key: Key, process: Process, secs: u64) {
         let since = Instant::now();
-        let mut idle = self.idle.lock().unwrap();
-        // Bound the number of expensive idle CLIs independently of the room cache.
-        if idle.len() >= 8 {
-            let oldest = idle.iter().min_by_key(|(_, v)| v.since).unwrap().0.clone();
-            idle.remove(&oldest);
+        let deadline = since + Duration::from_secs(secs.min(MAX_AGENT_IDLE_SECS));
+        let (cancel, cancelled) = oneshot::channel();
+        let entry = Idle {
+            since,
+            deadline,
+            process,
+            _cancel_timer: cancel,
+        };
+        let evicted = {
+            let mut idle = self.idle.lock().unwrap();
+            let replaced = idle.insert(key.clone(), entry);
+            if idle.len() > MAX_IDLE_AGENTS {
+                let oldest = idle.iter().min_by_key(|(_, v)| v.since).unwrap().0.clone();
+                idle.remove(&oldest)
+            } else {
+                replaced
+            }
+        };
+        if let Some(old) = evicted {
+            old.process.retire();
         }
-        idle.insert(key.clone(), Idle { since, process });
+
         let weak = Arc::downgrade(&self.idle);
         tokio::spawn(async move {
-            tokio::time::sleep_until(since + Duration::from_secs(secs.min(3600))).await;
-            if let Some(pool) = weak.upgrade() {
+            tokio::select! {
+                _ = cancelled => return,
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+            let Some(pool) = weak.upgrade() else { return };
+            let expired = {
                 let mut idle = pool.lock().unwrap();
-                if idle.get(&key).is_some_and(|v| v.since == since) {
-                    idle.remove(&key);
+                // Checkout and re-parking may have won the race with this timer.
+                if idle.get(&key).is_none_or(|v| v.deadline > Instant::now()) {
+                    return;
                 }
+                idle.remove(&key)
+            };
+            if let Some(old) = expired {
+                old.process.retire();
             }
         });
     }
@@ -79,7 +120,7 @@ impl Pool {
             return execute_turn(req, tx, cancel).await;
         };
         let key = (runtime.room.clone(), req.alias.clone());
-        let cached = self.idle.lock().unwrap().remove(&key);
+        let cached = self.checkout(&key);
         if req.permission != PermissionMode::ReadOnly
             || !matches!(req.provider, ProviderKind::Agy | ProviderKind::Codex)
         {
@@ -88,7 +129,6 @@ impl Pool {
         }
         let mut out = Output::default();
         let mut process = match cached
-            .map(|c| c.process)
             .filter(|p| p.compatible(&req))
             .and_then(|mut p| matches!(p.child.try_wait(), Ok(None)).then_some(p))
         {
@@ -179,6 +219,22 @@ struct Process {
 }
 
 impl Process {
+    // Only an idle process owned by this pool can reach this path. Give the
+    // native CLI a chance to finish its own cleanup before kill_on_drop.
+    fn retire(self) {
+        let Self {
+            mut child,
+            input,
+            lines,
+            ..
+        } = self;
+        drop(input);
+        tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(2), child.wait()).await;
+            drop(lines);
+        });
+    }
+
     fn compatible(&self, req: &TurnRequest) -> bool {
         self.provider == req.provider
             && self.cwd == req.cwd
@@ -307,5 +363,94 @@ impl Process {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::advance;
+
+    fn child() -> Process {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Process {
+            input: child.stdin.take().unwrap(),
+            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            provider: ProviderKind::Codex,
+            cwd: String::new(),
+            model: None,
+            effort: None,
+            session: "test".into(),
+            turn_id: None,
+            rpc_id: 0,
+        }
+    }
+
+    async fn tick(secs: u64) {
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(secs)).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_deadline_resets_and_never_applies_to_a_checked_out_process() {
+        let pool = Pool::new(DEFAULT_AGENT_IDLE_SECS);
+        let key = ("room".to_string(), "codex".to_string());
+        let runtime = pool.runtime(&key.0).unwrap();
+        let p = child();
+        let pid = p.child.id();
+        pool.park(key.clone(), p, runtime.idle_secs);
+        tick(3299).await;
+        let p = pool.checkout(&key).unwrap();
+        pool.park(key.clone(), p, runtime.idle_secs);
+        tick(3299).await;
+        let mut active = pool.checkout(&key).unwrap();
+        tick(7200).await;
+        assert_eq!(active.child.id(), pid);
+        assert!(active.child.try_wait().unwrap().is_none());
+        pool.park(key.clone(), active, runtime.idle_secs);
+        tick(3299).await;
+        assert!(pool.idle.lock().unwrap().contains_key(&key));
+        tick(1).await;
+        assert!(pool.idle.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_turns_keep_only_the_latest_sleeper() {
+        let pool = Pool::default();
+        let key = ("room".to_string(), "agy".to_string());
+        let mut p = child();
+        for _ in 0..100 {
+            pool.park(key.clone(), p, DEFAULT_AGENT_IDLE_SECS);
+            p = pool.checkout(&key).unwrap();
+        }
+        tick(1).await;
+        assert_eq!(Arc::weak_count(&pool.idle), 0);
+        pool.park(key, p, DEFAULT_AGENT_IDLE_SECS);
+        tick(1).await;
+        assert_eq!(Arc::weak_count(&pool.idle), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_evicts_oldest_idle_agent_only() {
+        let pool = Pool::default();
+        for i in 0..=MAX_IDLE_AGENTS {
+            pool.park(
+                (i.to_string(), "codex".into()),
+                child(),
+                DEFAULT_AGENT_IDLE_SECS,
+            );
+            tick(1).await;
+        }
+        let idle = pool.idle.lock().unwrap();
+        assert_eq!(idle.len(), MAX_IDLE_AGENTS);
+        assert!(!idle.contains_key(&("0".into(), "codex".into())));
+        assert!(idle.contains_key(&("1".into(), "codex".into())));
     }
 }

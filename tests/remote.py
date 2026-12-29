@@ -176,6 +176,57 @@ class Remote(unittest.TestCase):
         self.assertEqual(len(set(self.events("codex", "turn/start"))), 3)
         self.assertEqual(len(self.events("codex", "thread/resume")), 2)
 
+    def test_idle_graceful_close_and_worker_resume(self):
+        self.streams()
+        stop(self.server)
+        self.start_server("--agent-idle-secs", "1", "--cache-rooms", "0")
+        self.worker()
+        room = self.new("codex,agy@mac")
+        self.remote("send", room, "/discuss 1 start")
+        before = self.done(room)
+        original = self.events("agy", "prompt")[0]
+        hold = self.root / "hold-agy"
+        hold.touch()
+        self.remote("send", room, "@agy keep busy")
+        wait_for(lambda: len(self.events("agy", "prompt")) == 2)
+        time.sleep(1.2)
+        # The previous timer must not interrupt a turn in progress. The other
+        # alias, on the coordinator, should independently see a clean EOF.
+        self.assertFalse(self.events("agy", "eof"))
+        self.assertEqual(self.events("agy", "prompt"), [original, original])
+        wait_for(lambda: self.events("codex", "eof"))
+        self.assertIn("agy", self.show(room)["active"])
+        hold.unlink()
+        self.assertFalse(self.done(room)["messages"][-1]["is_error"])
+        self.assertEqual(wait_for(lambda: self.events("agy", "eof")), [original])
+        self.remote("send", room, "/discuss 1 continue")
+        after = self.done(room)
+        self.assertEqual([m["session_id"] for m in before["members"]],
+                         [m["session_id"] for m in after["members"]])
+        self.assertNotEqual(self.events("agy", "prompt")[-1], original)
+        self.assertEqual(len(self.events("codex", "thread/resume")), 1)
+        self.assertFalse(any(m["is_error"] for m in after["messages"]))
+
+    def test_idle_unresponsive_child_is_reaped(self):
+        self.streams()
+        stop(self.server)
+        self.start_server("--agent-idle-secs", "1")
+        (self.root / "ignore-eof").touch()
+        room = self.new()
+        self.remote("send", room, "one")
+        self.done(room)
+        pid = int(wait_for(lambda: self.events("codex", "eof"))[0])
+
+        def exited():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        wait_for(exited)
+        self.assertFalse(self.done(room)["messages"][-1]["is_error"])
+
     def test_force_oneshot(self):
         stop(self.server)
         self.start_server("--agent-idle-secs", "0")

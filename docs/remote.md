@@ -62,9 +62,13 @@ Each member has the form `[alias=]provider[@worker]`. For two Codex sessions you
 
 Read-only server turns use a persistent Codex app-server over stdio or an Agy process with stream-json input and output. This applies on the server and on connected workers. The server still waits for each speaker to finish before handing a discussion to the next member. A client can leave between updates without interrupting either process.
 
-Each host retains at most eight idle agent processes for up to five minutes by default. These processes use additional memory outside the server. A process is eligible for reuse only for the same room, alias, native session, provider, directory, model and effort. The server and each worker log starts, reuse and fallback to stderr. Only attach a native session to one active writer at a time.
+By default each agent expires after 55 minutes (3300 seconds) of inactivity following its last successful turn. Checking it out cancels the timer. A running turn has no idle deadline, even when the model or a tool is silent. Clearing the transcript cache after five minutes does not expire agents.
 
-To release agents sooner or force one CLI invocation per turn, start the server with one of these settings. The setting follows jobs to workers.
+Each server and worker keeps at most eight idle agents. Adding a ninth retires the least recently used idle process early. On expiry MBS closes the child’s stdin and allows two seconds for it to exit before forced cleanup. This applies only to processes that MBS started. Exiting the server, losing a worker connection or reaching a scheduler time limit can end processes sooner. The idle timer does not limit total process lifetime.
+
+These processes use additional memory outside the server. A process is eligible for reuse only for the same room, alias, native session, provider, directory, model and effort. The server and each worker log starts, reuse and fallback to stderr. Only attach a native session to one active writer at a time.
+
+Set the timeout from 0 to 3600 seconds when starting the server. Zero forces one CLI invocation per turn. The setting follows jobs to workers.
 
 ```sh
 mbs server --agent-idle-secs 60

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 root = Path(os.environ["ROOT"])
 agent = Path(sys.argv[0]).name
@@ -31,6 +32,8 @@ if agent == "agy":
         assert msg["event"] == "user" and msg["message"]["content"]
         log("prompt")
         emit(event="step_update", step_update=dict(step_type="agent_response", text_delta="part"))
+        while (root / "hold-agy").exists():
+            time.sleep(0.02)
         emit(event="result", result=dict(status="SUCCESS", response="agy done", conversation_id=session))
 else:
     assert sys.argv[1] == "app-server"
@@ -64,3 +67,7 @@ else:
             emit(id=num, result={})
         else:
             raise AssertionError(method)
+
+log("eof")
+if (root / "ignore-eof").exists():
+    time.sleep(15)

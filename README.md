@@ -16,7 +16,7 @@ mbs -C /path/to/project server
 mbs connect my-host --new --agents codex,agy
 ```
 
-Read-only server discussions can [reuse Codex and Agy processes](docs/remote.md#persistent-agents-and-fallback) across turns. Use `mbs server --agent-idle-secs 0` to launch a fresh CLI each turn.
+Read-only server discussions can [reuse Codex and Agy processes](docs/remote.md#persistent-agents-and-fallback) across turns for up to 55 minutes of idle time by default. Use `mbs server --agent-idle-secs 0` to launch a fresh CLI each turn.
 
 The server loads transcripts on demand and caches four recently used rooms by default. See [room storage and cache settings](docs/remote.md#room-storage-and-cache).
 

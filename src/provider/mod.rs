@@ -3,7 +3,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 mod persistent;
-pub use persistent::{Pool, Runtime};
+pub use persistent::{Pool, Runtime, DEFAULT_AGENT_IDLE_SECS, MAX_AGENT_IDLE_SECS};
 
 use crate::model::{Member, PermissionMode, ProviderKind, Room, StreamEvent};
 use tokio::sync::{mpsc, oneshot};

@@ -29,6 +29,9 @@ tokio = { version = "1", features = ["macros", "process", "io-util", "rt-multi-t
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
