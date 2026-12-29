@@ -25,13 +25,13 @@ enum StopState {
     CancellingForExit(Instant),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DispatchMode {
     Parallel,
     Sequential,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActiveTurn {
     pub alias: String,
     pub provider: ProviderKind,
@@ -42,7 +42,7 @@ pub struct ActiveTurn {
     pub target: MessageTarget,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AutoDiscussion {
     pub current_round: usize,
     pub total_rounds: usize,
@@ -74,6 +74,8 @@ pub enum Modal {
 
 pub struct App {
     pub store: RoomStore,
+    pub workers: Option<crate::remote::Workers>,
+    pub connected: bool,
     pub room: Room,
     /// Changes even when reloading a different snapshot of the same room.
     pub room_generation: u64,
@@ -118,6 +120,8 @@ impl App {
     ) -> Self {
         Self {
             store,
+            workers: None,
+            connected: false,
             room,
             room_generation: 0,
             dispatch_mode: DispatchMode::Parallel,
@@ -716,7 +720,7 @@ impl App {
         }
     }
 
-    fn handle_main_key(&mut self, key: KeyEvent) {
+    pub(crate) fn handle_main_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => self.request_stop(),
             KeyCode::PageUp => self.scroll_up(10),
@@ -861,7 +865,7 @@ impl App {
         }
     }
 
-    fn submit_input(&mut self) {
+    pub(crate) fn submit_input(&mut self) {
         let raw = self.input.trim().to_string();
         if raw.is_empty() {
             return;
@@ -1206,7 +1210,7 @@ impl App {
                     let perm = self.room.effective_permission(m);
                     lines.push(format!(
                         "  {} [{} · {} · {}] -> {}",
-                        m.alias,
+                        m.label(),
                         m.provider,
                         perm.badge(),
                         model_tag,
@@ -1639,7 +1643,11 @@ impl App {
         let req = TurnRequest {
             alias: member.alias.clone(),
             provider: member.provider,
-            cwd: self.room.cwd.clone(),
+            cwd: member
+                .worker
+                .as_ref()
+                .map_or(&self.room.cwd, |w| &w.cwd)
+                .clone(),
             prompt,
             session_id: member.session_id.clone(),
             permission,
@@ -1668,9 +1676,13 @@ impl App {
         );
 
         let tx = self.event_tx.clone();
-        tokio::spawn(async move {
-            execute_turn(req, tx, cancel_rx).await;
-        });
+        if let Some(binding) = member.worker {
+            crate::remote::dispatch(self.workers.as_ref(), binding, req, tx, cancel_rx);
+        } else {
+            tokio::spawn(async move {
+                execute_turn(req, tx, cancel_rx).await;
+            });
+        }
     }
 
     pub fn stop_hint(&self) -> Option<&'static str> {
@@ -1745,7 +1757,7 @@ impl App {
         self.save_now()
     }
 
-    fn cancel_all_turns(&mut self) {
+    pub(crate) fn cancel_all_turns(&mut self) {
         self.stop = StopState::Running;
         self.pending_seq_queue.clear();
         self.auto_discussion = None;

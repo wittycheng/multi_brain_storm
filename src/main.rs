@@ -3,6 +3,7 @@ mod markdown;
 mod model;
 mod models;
 mod provider;
+mod remote;
 mod sessions;
 mod store;
 mod ui;
@@ -132,6 +133,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Run a private, single-user room server in the foreground
+    Server,
+    /// Open the local TUI against a server on this machine or an SSH host
+    Connect(remote::Connect),
+    /// List, create, inspect or control server rooms without a terminal
+    Remote(remote::Control),
+    /// Offer native agents from this machine to a trusted room server
+    Worker(remote::Worker),
+    /// Relay standard I/O to the local private server socket (SSH transport)
+    #[command(hide = true)]
+    Bridge,
     /// List saved collaborative rooms and their bound native sessions
     Rooms,
     /// List discoverable native Codex / Agy / Claude sessions
@@ -162,9 +174,17 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Each SSH client has its own relay. Avoid a runtime per CPU on large hosts.
+    if matches!(cli.command, Some(Commands::Bridge)) {
+        return remote::bridge();
+    }
+    run(cli)
+}
+
+#[tokio::main]
+async fn run(cli: Cli) -> Result<()> {
     let store = RoomStore::default_store()?;
     let cwd = match &cli.cwd {
         Some(dir) => dir.clone(),
@@ -173,6 +193,11 @@ async fn main() -> Result<()> {
 
     if let Some(cmd) = cli.command {
         match cmd {
+            Commands::Server => return remote::serve(&cwd).await,
+            Commands::Bridge => unreachable!(),
+            Commands::Connect(opts) => return remote::connect(opts, store).await,
+            Commands::Remote(opts) => return remote::control(opts).await,
+            Commands::Worker(opts) => return remote::worker(opts).await,
             Commands::Rooms => {
                 let rooms = store.list()?;
                 if rooms.is_empty() {

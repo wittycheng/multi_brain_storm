@@ -33,7 +33,7 @@ pub fn render(f: &mut Frame, app: &App, history: &mut TranscriptCache) {
 
     match &app.modal {
         Modal::None => {}
-        Modal::Help => render_help_modal(f, area),
+        Modal::Help => render_help_modal(f, area, app.connected),
         Modal::Attach {
             loading,
             selected,
@@ -118,7 +118,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 
     let mut header_spans = vec![
         Span::styled(
-            "mbs",
+            if app.connected { "mbs · server" } else { "mbs" },
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -174,7 +174,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         let prefix = if is_running { spinner } else { "●" };
 
         member_spans.push(Span::styled(
-            format!("{prefix} {}", m.alias),
+            format!("{prefix} {}", m.label()),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
         member_spans.push(Span::styled(
@@ -355,7 +355,11 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect, history: &mut Transcr
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
-            "  • /handoff codex             — jump into native interactive codex, return to mbs on exit.",
+            if app.connected {
+                "  • /rooms to switch rooms, /workers to see other machines, Ctrl+Q to detach."
+            } else {
+                "  • /handoff codex             — jump into native interactive codex, return to mbs on exit."
+            },
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
@@ -428,7 +432,11 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         ))
     } else if app.is_busy() {
         Line::from(Span::styled(
-            " Running... Esc cancel · PgUp/PgDn scroll · Ctrl+Q quit",
+            if app.connected {
+                " Running... Esc cancel · PgUp/PgDn scroll · Ctrl+Q detach"
+            } else {
+                " Running... Esc cancel · PgUp/PgDn scroll · Ctrl+Q quit"
+            },
             Style::default().fg(Color::DarkGray),
         ))
     } else {
@@ -440,9 +448,11 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
             .collect::<Vec<_>>()
             .join(" ");
         Line::from(Span::styled(
-            format!(
-                " {mentions} · /discuss [N] · /exec · /handoff · /perm · /model · /attach · /help"
-            ),
+            if app.connected {
+                format!(" {mentions} · /discuss [N] · /exec · /rooms · /workers · /help · Ctrl+Q detach")
+            } else {
+                format!(" {mentions} · /discuss [N] · /exec · /handoff · /perm · /model · /attach · /help")
+            },
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -464,6 +474,8 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
             ""
         } else if app.auto_discussion.is_some() {
             "Type to interject. Esc to finish this reply, Esc again to interrupt."
+        } else if app.connected {
+            "Ask everyone, @mention a member, /discuss 3, or /help"
         } else {
             "Ask everyone, @codex / @agy, /discuss 3, /exec codex <task>, or /handoff codex..."
         };
@@ -878,56 +890,78 @@ fn render_rooms_modal(f: &mut Frame, app: &App, area: Rect, selected: usize) {
     f.render_widget(list, popup);
 }
 
-fn render_help_modal(f: &mut Frame, area: Rect) {
+fn render_help_modal(f: &mut Frame, area: Rect, connected: bool) {
     let popup = centered_rect(82, 80, area);
     f.render_widget(Clear, popup);
 
-    let text = vec![
-        Line::from(Span::styled(
-            "Messaging & Autonomous Discussion",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::raw("  <text>                        Send to all members (or interject during /discuss)"),
-        Line::raw("  @codex ... / @codex @agy ...  Address one or multiple specific members"),
-        Line::raw("  /discuss [N] [topic]  (/d)    Run N alternating rounds (stops on [CONVERGED])"),
-        Line::raw("  /stop  (or Esc)               In /discuss, finish this reply. Repeat at the prompt to cancel."),
-        Line::raw("  Ctrl+C                        Cancel immediately, or quit if idle"),
-        Line::raw("  /mode [par|seq]               Toggle parallel vs sequential replies"),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "Execution & Permissions (ro | workspace | auto | yolo)",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::raw("  /exec <alias> [mode] <task>   Let one member execute alone (default: workspace)"),
-        Line::raw("  /handoff <alias> [mode] [msg] Suspend mbs -> run native interactive CLI -> return"),
-        Line::raw("  /perm <ro|workspace|auto|yolo>           Set room default permission"),
-        Line::raw("  /perm <alias> <mode|inherit>             Set per-member permission"),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "Models, Sessions & Rooms",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::raw("  /model (/m)                   Interactive model & effort picker (next turn)"),
-        Line::raw("  /attach (/a)                  Attach existing Codex / Agy session"),
-        Line::raw("  /sessions (/s)                Show native resume commands, perms & models"),
-        Line::raw("  /rooms (/r)                   Switch saved room or start new"),
-        Line::raw("  /add <codex|agy|claude> [alias]  ·  /add acp [alias --] <cmd...>  ·  /remove <alias>"),
-        Line::raw("  /math [unicode|raw]           Toggle Unicode vs Raw highlighted LaTeX math"),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "Keys",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::raw("  Enter send · Shift+Enter / Ctrl+J newline · PgUp/PgDn or Wheel scroll · Ctrl+Q save & quit"),
-    ];
+    let text = if connected {
+        vec![
+            Line::styled(" Server room", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Line::raw("  <text> or @alias <text>      Ask everyone or selected members"),
+            Line::raw("  /discuss [N] [topic]         Alternate speakers. Type to interject."),
+            Line::raw("  Esc or /stop                 Finish this discussion reply. Repeat to interrupt."),
+            Line::raw("  Ctrl+C                       Interrupt immediately, or detach when idle"),
+            Line::raw("  /rooms or /switch <id>       Change rooms while other turns continue"),
+            Line::raw("  /new [codex,peer=agy@mac]    Create a server room"),
+            Line::raw("  /workers                     Show connected machines"),
+            Line::raw("  /add <provider>[@mac] [name] Add a member, optionally on a worker"),
+            Line::raw("  /remove <alias>              Remove a member"),
+            Line::raw("  /attach <alias> <id>         Bind a native session before the first turn"),
+            Line::raw("  /sessions                    Show session IDs and permissions"),
+            Line::raw("  /model or /effort            Supply an alias and a value"),
+            Line::raw("  /perm [alias] <mode>         Set room or member permission"),
+            Line::raw("  /exec <alias> [mode] <task>  Delegate one task"),
+            Line::raw("  /mode [par|seq]              Choose parallel or sequential replies"),
+            Line::raw("  Ctrl+Q or /detach            Leave the server and its agents running"),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                "Messaging & Autonomous Discussion",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::raw("  <text>                        Send to all members (or interject during /discuss)"),
+            Line::raw("  @codex ... / @codex @agy ...  Address one or multiple specific members"),
+            Line::raw("  /discuss [N] [topic]  (/d)    Run N alternating rounds (stops on [CONVERGED])"),
+            Line::raw("  /stop  (or Esc)               In /discuss, finish this reply. Repeat at the prompt to cancel."),
+            Line::raw("  Ctrl+C                        Cancel immediately, or quit if idle"),
+            Line::raw("  /mode [par|seq]               Toggle parallel vs sequential replies"),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "Execution & Permissions (ro | workspace | auto | yolo)",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::raw("  /exec <alias> [mode] <task>   Let one member execute alone (default: workspace)"),
+            Line::raw("  /handoff <alias> [mode] [msg] Suspend mbs -> run native interactive CLI -> return"),
+            Line::raw("  /perm <ro|workspace|auto|yolo>           Set room default permission"),
+            Line::raw("  /perm <alias> <mode|inherit>             Set per-member permission"),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "Models, Sessions & Rooms",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::raw("  /model (/m)                   Interactive model & effort picker (next turn)"),
+            Line::raw("  /attach (/a)                  Attach existing Codex / Agy session"),
+            Line::raw("  /sessions (/s)                Show native resume commands, perms & models"),
+            Line::raw("  /rooms (/r)                   Switch saved room or start new"),
+            Line::raw("  /add <codex|agy|claude> [alias]  ·  /add acp [alias --] <cmd...>  ·  /remove <alias>"),
+            Line::raw("  /math [unicode|raw]           Toggle Unicode vs Raw highlighted LaTeX math"),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "Keys",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::raw("  Enter send · Shift+Enter / Ctrl+J newline · PgUp/PgDn or Wheel scroll · Ctrl+Q save & quit"),
+        ]
+    };
 
     let p = Paragraph::new(text).block(
         Block::default()

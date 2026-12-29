@@ -6,7 +6,17 @@
 
 A lightweight, single-binary Rust terminal TUI for **human + multi-AI collaborative discussion** with **bidirectional native session reuse** across **Codex CLI** (`codex`), **Antigravity CLI** (`agy`), **Claude Code** (`claude`), and any **Agent Client Protocol (ACP)** coding agent (`opencode`, `dsh`, `gemini`, etc.).
 
-No web server. No Node/Python runtime. No Docker. No SQLite wrapper locking your history. Just drop one ~2 MB static binary onto your laptop or remote SSH/HPC cluster inside `tmux`.
+Run `mbs` on its own, or use the [optional single-user room server](docs/remote.md) to keep discussions running after you disconnect. Both modes use the same binary. No web service, database, or port forwarding is required.
+
+```sh
+# On the machine hosting the project, in a persistent terminal
+mbs -C /path/to/project server
+
+# On your laptop, using your SSH configuration
+mbs connect my-host --new --agents codex,agy
+```
+
+Start `/discuss 3 Review the design`, then press **Ctrl+Q** to detach. Run `mbs connect my-host` to return to the latest room. You can also [bring an agent from your laptop into the room](docs/remote.md#run-agents-on-two-machines).
 
 ![mbs terminal demo](docs/demo.gif)
 
@@ -19,7 +29,7 @@ When you want two coding agents to debate a design or cross-check each other's w
 | Approach | Typical limitation | How `mbs` differs |
 | --- | --- | --- |
 | **MCP sub-agent calls** (Agent A calls Agent B) | Agent B's replies are buried inside tool calls; hard for you to join the debate or resume Agent B's session later | Every agent speaks visibly in one shared room; you can address everyone, `@mention` subsets, or interject mid-discussion |
-| **Web / Electron orchestrators** (T3 Code, Orca, etc.) | Heavy runtime, web server + port forwarding over SSH, conversation history locked inside a third-party DB | Single static Rust binary TUI; works natively in `tmux`/SSH with zero background server or external DB |
+| **Web / Electron orchestrators** (T3 Code, Orca, etc.) | Heavy runtime, web server + port forwarding over SSH, conversation history locked inside a third-party DB | Single Rust binary with standalone and server modes. SSH carries room updates over standard I/O |
 | **`tmux` pane wrappers** (Claude Squad, etc.) | Each agent lives in an isolated pane with no shared context or turn coordination | Shared room transcript incrementally synced (`seen_seqs`) into each agent's native session |
 | **API-key frameworks** (AutoGen, CrewAI, LangGraph) | Require raw API keys and rebuild coding harnesses from scratch | Reuses your existing CLI subscriptions, local tools, sandboxes, and native sessions |
 

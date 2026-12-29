@@ -119,7 +119,15 @@ impl fmt::Display for PermissionMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerBinding {
+    pub name: String,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerBinding>,
     pub alias: String,
     pub provider: ProviderKind,
     pub session_id: Option<String>,
@@ -142,6 +150,7 @@ impl Member {
     pub fn new(alias: String, provider: ProviderKind) -> Self {
         Self {
             alias,
+            worker: None,
             provider,
             session_id: None,
             model: None,
@@ -189,9 +198,16 @@ impl Member {
         }
     }
 
+    pub fn label(&self) -> String {
+        match &self.worker {
+            Some(w) => format!("{}@{}", self.alias, w.name),
+            None => self.alias.clone(),
+        }
+    }
+
     pub fn short_session(&self) -> String {
         match &self.session_id {
-            Some(id) if id.len() > 8 => id[..8].to_string(),
+            Some(id) if id.len() > 8 => id.chars().take(8).collect(),
             Some(id) => id.clone(),
             None => "new".to_string(),
         }
@@ -360,7 +376,7 @@ pub struct HandoffRequest {
     pub initial_prompt: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StreamEvent {
     SessionId {
         alias: String,

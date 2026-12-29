@@ -1,0 +1,295 @@
+"""Black-box tests for mbs server, SSH bridge, TUI and workers. No network or API calls."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+
+MBS = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "target/debug/mbs"
+CODEX = r"""
+cat >>"$ROOT/prompts"
+echo "$*" >>"$ROOT/codex.args"
+echo '{"type":"thread.started","thread_id":"server-session"}'
+while test -f "$ROOT/pause-codex"; do sleep 0.05; done
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"server says hello"}}'
+"""
+AGY = r"""
+pwd -P >>"$ROOT/agy.cwd"
+echo "$*" >>"$ROOT/agy.args"
+echo '{"event":"init","conversation_id":"worker-session"}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"你好"}}'
+while test -f "$ROOT/pause-agy"; do sleep 0.05; done
+echo '{"event":"result","result":{"response":"worker says hello"}}'
+"""
+SSH = r"""
+for arg; do cmd=$arg; done
+case "$*" in *"ClearAllForwardings=yes"*) ;; *) exit 10 ;; esac
+export MBS_HOME="$ROOT/server-home"
+exec /bin/sh -c "$cmd"
+"""
+
+
+def wait_for(check):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.04)
+    raise AssertionError(f"Timed out waiting for {check}")
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+class Remote(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.root = root = Path(temp.name).resolve()
+        for name in ["server-home", "project", "laptop", "bin"]:
+            (root / name).mkdir()
+        for name, body in [("codex", CODEX), ("agy", AGY), ("ssh", SSH)]:
+            exe = root / "bin" / name
+            exe.write_text("#!/bin/sh\nset -eu\n" + body)
+            exe.chmod(0o755)
+        (root / "bin" / "mbs").symlink_to(MBS)
+        self.env = dict(PATH=f"{root}/bin:/usr/bin:/bin", ROOT=str(root),
+                        HOME=str(root), TERM="xterm-256color", LANG="en_US.UTF-8",
+                        MBS_HOME=str(root / "client-home"), TOKIO_WORKER_THREADS="2")
+        self.server_env = dict(self.env, MBS_HOME=str(root / "server-home"))
+        self.start_server()
+
+    def spawn(self, *args, env=None, **kwargs):
+        proc = subprocess.Popen([MBS, *args], env=env or self.env, cwd=self.root, **kwargs)
+        self.addCleanup(stop, proc)
+        return proc
+
+    def start_server(self):
+        self.server = self.spawn("-C", "project", "server", env=self.server_env)
+        wait_for(lambda: (self.root / "server-home/server/mbs.sock").exists())
+
+    def worker(self, path="laptop"):
+        worker = self.spawn("worker", "mac", "--host", "test", "-C", path, "--agents", "agy")
+        wait_for(lambda: "mac" in self.remote("workers"))
+        return worker
+
+    def remote(self, *args, error=False):
+        proc = subprocess.run([MBS, "remote", "--host", "test", *args], cwd=self.root,
+                              env=self.env, capture_output=True, timeout=6, text=True)
+        self.assertEqual(proc.returncode != 0, error, (args, proc.stdout, proc.stderr))
+        return (proc.stderr if error else proc.stdout).strip()
+
+    def new(self, agents="codex"):
+        return self.remote("new", "--agents", agents)
+
+    def show(self, room):
+        return json.loads(self.remote("show", room))
+
+    def done(self, room):
+        def idle():
+            view = self.show(room)
+            if not view["active"] and not view["discussion"]:
+                return view["room"]
+        return wait_for(idle)
+
+    def test_rooms(self):
+        self.worker()
+        room = self.new("codex,review=agy@mac")
+        other = self.new("agy@mac")
+        pause = self.root / "pause-codex"
+        pause.touch()
+        self.remote("send", room, "/discuss 2 测试")
+        self.assertIn("codex", self.show(room)["active"])
+        self.remote("send", room, "human comment")
+        self.remote("send", other, "@agy separate")
+        self.assertEqual(len(self.done(other)["messages"]), 2)
+        self.assertIn("review@mac", self.remote("list"))
+        pause.unlink()
+        result = self.done(room)
+        self.assertEqual([m["sender"] for m in result["messages"]],
+                         ["You", "You", "codex", "review", "codex", "review"])
+        self.assertEqual([m["session_id"] for m in result["members"]],
+                         ["server-session", "worker-session"])
+        self.assertIn("resume --json server-session", (self.root / "codex.args").read_text())
+        self.assertIn(str(self.root / "project"), (self.root / "codex.args").read_text())
+        args = (self.root / "agy.args").read_text()
+        self.assertIn("--resume worker-session", args)
+        self.assertIn("human comment", args)
+        self.assertEqual(set((self.root / "agy.cwd").read_text().splitlines()),
+                         {str(self.root / "laptop")})
+        self.assertFalse(list((self.root / "client-home").rglob("*.json")))
+        stop(self.server)
+        self.start_server()
+        self.assertEqual(self.done(room), result)
+        wait_for(lambda: "mac" in self.remote("workers"))
+        self.remote("send", room, "@review continue")
+        self.assertEqual(self.done(room)["messages"][-1]["text"], "worker says hello")
+
+    def test_subscribers(self):
+        self.worker()
+        room = self.new("agy@mac")
+
+        def subscribe():
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(sock.close)
+            sock.settimeout(5)
+            sock.connect(str(self.root / "server-home/server/mbs.sock"))
+            stream = sock.makefile("rb")
+            self.addCleanup(stream.close)
+            self.assertEqual(json.loads(stream.readline()), {"Hello": 1})
+            sock.sendall(json.dumps({"Open": {"id": room, "new": None}}).encode() + b"\n")
+
+            def view():
+                return json.loads(stream.readline())["View"]
+            return view
+
+        early = subscribe()
+        self.assertTrue(early()["reset"])
+        pause = self.root / "pause-agy"
+        pause.touch()
+        self.remote("send", room, "/discuss 1 first")
+        messages = []
+        while True:
+            frame = early()
+            self.assertFalse(frame["reset"])
+            messages.extend(frame["room"]["messages"])
+            if frame["active"]["agy"]["text"] == "你好":
+                break
+        late = subscribe()
+        snapshot = late()
+        self.assertTrue(snapshot["reset"])
+        self.assertEqual(snapshot["active"]["agy"]["text"], "你好")
+        self.assertEqual(snapshot["room"]["messages"], messages)
+        self.remote("send", room, "second")
+        for read in [early, late]:
+            while True:
+                frame = read()
+                if frame["room"]["messages"]:
+                    break
+            self.assertEqual([m["text"] for m in frame["room"]["messages"]], ["second"])
+            self.assertEqual(frame["prefixes"]["agy"], len("你好".encode()))
+            self.assertEqual(frame["active"]["agy"]["text"], "")
+        pause.unlink()
+        self.done(room)
+
+    def test_server_shutdown(self):
+        room = self.new()
+        (self.root / "pause-codex").touch()
+        self.remote("send", room, "/discuss 3 test")
+        wait_for(lambda: self.show(room)["room"]["members"][0]["session_id"])
+        stop(self.server)
+        self.start_server()
+        saved = self.done(room)
+        self.assertTrue(saved["messages"][-1]["is_error"])
+        self.assertEqual(saved["members"][0]["session_id"], "server-session")
+        self.assertEqual(len((self.root / "codex.args").read_text().splitlines()), 1)
+
+    def test_stopping(self):
+        self.worker()
+        room = self.new("agy@mac,codex")
+        pause = self.root / "pause-agy"
+        for hard in [False, True]:
+            pause.touch()
+            self.remote("send", room, "/discuss 3 test")
+            wait_for(lambda: self.show(room)["active"]["agy"]["text"] == "你好")
+            self.remote("stop", room)
+            self.assertIn("agy", self.show(room)["active"])
+            if hard:
+                self.remote("stop", room, "--now")
+            else:
+                pause.unlink()
+            msg = self.done(room)["messages"][-1]
+            self.assertEqual(msg["sender"], "agy")
+            self.assertEqual(msg["is_error"], hard)
+        self.assertFalse((self.root / "codex.args").exists())
+
+    def test_worker_loss(self):
+        worker = self.worker()
+        room = self.new("agy@mac")
+        self.remote("send", room, "/exec agy workspace test")
+        self.assertTrue(self.done(room)["messages"][-1]["is_error"])
+        self.assertFalse((self.root / "agy.args").exists())
+        pause = self.root / "pause-agy"
+        pause.touch()
+        self.remote("send", room, "test")
+        wait_for(lambda: self.show(room)["active"]["agy"]["text"])
+        stop(worker)
+        self.assertTrue(self.done(room)["messages"][-1]["is_error"])
+        wait_for(lambda: not self.remote("workers"))
+        pause.unlink()
+        self.remote("send", room, "offline")
+        self.assertTrue(self.done(room)["messages"][-1]["is_error"])
+        self.worker("project")
+        self.remote("send", room, "wrong directory")
+        self.assertTrue(self.done(room)["messages"][-1]["is_error"])
+        self.assertEqual(len((self.root / "agy.cwd").read_text().splitlines()), 1)
+
+    def test_private_socket(self):
+        directory = self.root / "server-home/server"
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        duplicate = self.spawn("server", env=self.server_env, stderr=subprocess.DEVNULL)
+        self.assertNotEqual(duplicate.wait(timeout=4), 0)
+        self.assertIn("offline", self.remote("new", "--agents", "agy@missing", error=True))
+        room = self.new()
+        self.remote("send", room, "/attach codex previous")
+        self.remote("send", room, "test")
+        self.done(room)
+        self.assertIn("resume --json previous", (self.root / "codex.args").read_text())
+
+    def test_tui(self):
+        room = self.new()
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        tui = self.spawn("connect", "test", "--room", room, "--remote-bin", MBS,
+                         stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+
+        def expect(text):
+            output = bytearray()
+
+            def read():
+                if select.select([master], [], [], 0.1)[0]:
+                    output.extend(os.read(master, 65536))
+                return text.encode() in output
+            wait_for(read)
+
+        expect(room)
+        os.write(master, b"/rooms\r")
+        expect("Server rooms")
+        os.write(master, b"\r")
+        stop(self.server)
+        expect("Reconnecting")
+        self.start_server()
+        self.remote("send", room, "afterrestart")
+        expect("afterrestart")
+        self.done(room)
+        pause = self.root / "pause-codex"
+        pause.touch()
+        os.write(master, b"/discuss 2 detached\r\x11")
+        expect("Detached from room")
+        self.assertEqual(tui.wait(timeout=4), 0)
+        self.assertTrue(self.show(room)["active"])
+        pause.unlink()
+        self.assertEqual(self.done(room)["messages"][-1]["text"], "server says hello")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

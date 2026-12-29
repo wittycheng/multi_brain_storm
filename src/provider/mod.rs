@@ -6,7 +6,7 @@ pub mod codex;
 use crate::model::{Member, PermissionMode, ProviderKind, Room, StreamEvent};
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnRequest {
     pub alias: String,
     pub provider: ProviderKind,
@@ -45,6 +45,7 @@ pub fn build_incremental_prompt(
     };
 
     if !member.introduced {
+        let cwd = member.worker.as_ref().map_or(&room.cwd, |w| &w.cwd);
         let peers: Vec<String> = room
             .members
             .iter()
@@ -70,12 +71,12 @@ pub fn build_incremental_prompt(
         if member.attached_existing {
             parts.push(format!(
                 "[Joining a collaborative discussion in {} as '{}' alongside {}. {} Your prior context in this session is preserved.]",
-                room.cwd, member.alias, peer_desc, mode_note
+                cwd, member.alias, peer_desc, mode_note
             ));
         } else {
             parts.push(format!(
                 "[Collaborative discussion in {} as '{}' alongside {}. {} Respond concisely and directly.]",
-                room.cwd, member.alias, peer_desc, mode_note
+                cwd, member.alias, peer_desc, mode_note
             ));
         }
     }

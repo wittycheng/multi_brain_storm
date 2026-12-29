@@ -3,12 +3,13 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct RoomStore {
     rooms_dir: PathBuf,
 }
 
 impl RoomStore {
-    pub fn default_store() -> Result<Self> {
+    pub fn home() -> Result<PathBuf> {
         let base = if let Ok(custom) = std::env::var("MBS_HOME") {
             PathBuf::from(custom)
         } else {
@@ -16,7 +17,11 @@ impl RoomStore {
                 .context("cannot determine home directory")?
                 .join(".mbs")
         };
-        Self::new(base.join("rooms"))
+        Ok(base)
+    }
+
+    pub fn default_store() -> Result<Self> {
+        Self::new(Self::home()?.join("rooms"))
     }
 
     pub fn new(rooms_dir: PathBuf) -> Result<Self> {
