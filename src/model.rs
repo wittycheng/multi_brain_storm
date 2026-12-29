@@ -246,6 +246,8 @@ pub enum MessageTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_round: Option<usize>,
     pub seq: usize,
     pub sender: String,
     pub provider: Option<ProviderKind>,
@@ -353,6 +355,7 @@ impl Room {
         }
         self.updated_at = Utc::now();
         self.messages.push(Message {
+            blind_round: None,
             seq,
             sender,
             provider,

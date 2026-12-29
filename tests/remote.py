@@ -120,6 +120,60 @@ class Remote(unittest.TestCase):
         return [line.split()[1] for line in (self.root / f"{name}.events").read_text().splitlines()
                 if line.split()[0] == kind]
 
+    def prompts(self, provider):
+        return [json.loads(s) for s in (self.root / f"{provider}.prompts").read_text().splitlines()]
+
+    def test_blind_review(self):
+        self.streams()
+        self.worker()
+        room = self.new("codex,agy@mac")
+        self.remote("send", room, "/mode seq")
+        self.remote("send", room, "/perm codex workspace")
+        hold = self.root / "hold-agy"
+        hold.touch()
+        self.remote("send", room, "/blind design Ω")
+        wait_for(lambda: len(self.show(room)["room"]["messages"]) == 2)
+        self.assertEqual(set(self.show(room)["active"]), {"agy"})
+        self.remote("send", room, "check retries")
+        self.assertEqual(len(self.prompts("codex")), 1)
+        hold.unlink()
+        messages = self.done(room)["messages"]
+        self.assertEqual([m.get("blind_round") for m in messages], [1, 1, None, 1, 2, 2])
+        for name, peer in (("codex", "agy"), ("agy", "codex")):
+            first, review = self.prompts(name)
+            self.assertIn("design Ω", first)
+            self.assertNotIn(peer + " done", first)
+            self.assertNotIn("check retries", first)
+            self.assertEqual(review.count(peer + " done"), 1)
+            self.assertIn("check retries", review)
+        self.remote("send", room, "/blind 1 new issue")
+        self.assertEqual(len(self.done(room)["messages"]), 9)
+        self.assertNotIn("agy done", self.prompts("codex")[-1])
+
+    def test_blind_failure_and_stop(self):
+        self.streams()
+        self.worker()
+        self.remote("send", self.new(), "/blind alone", error=True)
+        room = self.new("codex,agy@mac")
+        self.remote("send", room, "/blind", error=True)
+        for fail in (True, False):
+            hold = self.root / "hold-agy"
+            hold.touch()
+            crash = self.root / "crash"
+            if fail:
+                crash.touch()
+            self.remote("send", room, "/blind check this")
+            wait_for(lambda: set(self.show(room)["active"]) == {"agy"})
+            if fail:
+                crash.unlink()
+            else:
+                self.remote("stop", room)
+            hold.unlink()
+            msgs = self.done(room)["messages"]
+            self.assertEqual(msgs[-2]["is_error"], fail)
+            self.assertFalse(msgs[-1]["is_error"])
+            self.assertEqual(len(msgs), 3 if fail else 6)
+
     def test_bidirectional(self):
         self.streams()
         self.worker()

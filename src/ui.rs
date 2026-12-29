@@ -140,7 +140,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     if let Some(ad) = &app.auto_discussion {
         header_spans.push(Span::raw(" "));
         header_spans.push(Span::styled(
-            format!(" AUTO R{}/{} ", ad.current_round, ad.total_rounds),
+            format!(" {} R{}/{} ", if ad.blind_topic.is_some() { "BLIND" } else { "AUTO" }, ad.current_round, ad.total_rounds),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
@@ -289,6 +289,8 @@ fn append_message(
                 .join(" ");
             format!(" → {m}")
         }
+        MessageTarget::Discuss if msg.blind_round == Some(1) => " [blind]".into(),
+        MessageTarget::Discuss if msg.blind_round.is_some() => format!(" [review {}]", msg.blind_round.unwrap()),
         MessageTarget::Discuss if msg.sender == "You" => " [discuss]".to_string(),
         MessageTarget::Exec { alias, permission } if msg.sender == "You" => {
             format!(" → exec @{alias} [{}]", permission.badge())
@@ -347,7 +349,7 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect, history: &mut Transcr
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
-            "  • /discuss 3 [topic]         — autonomous alternating discussion for N rounds.",
+            "  • /discuss 3 [topic] for alternating turns, /blind <topic> for independent answers and review.",
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
@@ -898,6 +900,7 @@ fn render_help_modal(f: &mut Frame, area: Rect, connected: bool) {
         vec![
             Line::styled(" Server room", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Line::raw("  <text> or @alias <text>      Ask everyone or selected members"),
+            Line::raw("  /blind [N] <topic>           Independent answers, then peer review (default 2 rounds)"),
             Line::raw("  /discuss [N] [topic]         Alternate speakers. Type to interject."),
             Line::raw("  Esc or /stop                 Finish this discussion reply. Repeat to interrupt."),
             Line::raw("  Ctrl+C                       Interrupt immediately, or detach when idle"),
@@ -924,6 +927,7 @@ fn render_help_modal(f: &mut Frame, area: Rect, connected: bool) {
             )),
             Line::raw("  <text>                        Send to all members (or interject during /discuss)"),
             Line::raw("  @codex ... / @codex @agy ...  Address one or multiple specific members"),
+            Line::raw("  /blind [N] <topic>           Independent answers, then peer review (default 2 rounds)"),
             Line::raw("  /discuss [N] [topic]  (/d)    Run N alternating rounds (stops on [CONVERGED])"),
             Line::raw("  /stop  (or Esc)               In /discuss, finish this reply. Repeat at the prompt to cancel."),
             Line::raw("  Ctrl+C                        Cancel immediately, or quit if idle"),
@@ -1142,6 +1146,7 @@ mod tests {
         app.active_turns.insert(
             "codex".into(),
             crate::app::ActiveTurn {
+                blind_round: None,
                 alias: "codex".into(),
                 provider: ProviderKind::Codex,
                 text: "new".into(),

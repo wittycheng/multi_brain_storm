@@ -1,3 +1,4 @@
+mod blind;
 use crate::markdown::MathMode;
 use crate::model::{
     DiscoveredSession, HandoffRequest, Member, MessageTarget, PermissionMode, ProviderKind, Room,
@@ -33,6 +34,8 @@ pub enum DispatchMode {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActiveTurn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_round: Option<usize>,
     pub alias: String,
     pub provider: ProviderKind,
     pub text: String,
@@ -44,6 +47,8 @@ pub struct ActiveTurn {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AutoDiscussion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_topic: Option<usize>,
     pub current_round: usize,
     pub total_rounds: usize,
     pub order: Vec<String>,
@@ -895,8 +900,11 @@ impl App {
             );
             ad.converged_in_round = 0;
             let _ = self.store.save(&self.room);
-            self.status_notice =
-                Some("Interjected — next speaker will see your message (Esc to finish after this reply).".into());
+            self.status_notice = Some(if ad.blind_topic.is_some() {
+                "Interjection saved. No changes to prompts already sent this round.".into()
+            } else {
+                "Interjected — next speaker will see your message (Esc to finish after this reply).".into()
+            });
             return;
         }
 
@@ -978,7 +986,12 @@ impl App {
         let cmd = parts.next().unwrap_or("");
         let rest: Vec<&str> = parts.collect();
 
+        if self.is_busy() && matches!(cmd, "/add" | "/remove" | "/rm" | "/rooms" | "/r" | "/blind") {
+            self.status_notice = Some("Wait for the current turns or press Esc to stop.".into());
+            return;
+        }
         match cmd {
+            "/blind" => self.start_blind(&raw[cmd.len()..]),
             "/quit" | "/q" | "/exit" => self.request_quit(),
             "/help" | "/h" => {
                 self.modal = Modal::Help;
@@ -1572,6 +1585,7 @@ impl App {
         };
 
         self.auto_discussion = Some(AutoDiscussion {
+            blind_topic: None,
             current_round: 1,
             total_rounds,
             order,
@@ -1664,6 +1678,10 @@ impl App {
         self.active_turns.insert(
             member.alias.clone(),
             ActiveTurn {
+                blind_round: match ctx {
+                    PromptContext::Blind { round, .. } => Some(round),
+                    _ => None,
+                },
                 alias: member.alias.clone(),
                 provider: member.provider,
                 text: String::new(),
@@ -1689,7 +1707,7 @@ impl App {
     pub fn stop_hint(&self) -> Option<&'static str> {
         match self.stop {
             StopState::Running => None,
-            StopState::AfterSpeaker => Some("Stopping after this reply. Esc again to cancel now."),
+            StopState::AfterSpeaker => Some("Finishing active replies. Esc again to cancel now."),
             StopState::Quitting(_) => {
                 Some("Saving and quitting in up to 3s. Esc to cancel turns now.")
             }
@@ -1831,6 +1849,12 @@ impl App {
                     }
                 }
 
+                let blind = self.auto_discussion.as_ref().is_some_and(|ad| ad.blind_topic.is_some());
+                let error = if blind && error.is_none() && final_text.trim().is_empty() {
+                    Some("empty blind response".to_string())
+                } else {
+                    error
+                };
                 let merged_tools = if tools.is_empty() { turn.tools } else { tools };
                 // Provider status is authoritative, independent of the reply text.
                 let is_err = error.is_some();
@@ -1862,6 +1886,8 @@ impl App {
                     is_err,
                 );
 
+                self.room.messages.last_mut().unwrap().blind_round = turn.blind_round;
+
                 if !is_err {
                     if let Some(m) = self.room.member_mut(&alias) {
                         m.seen_seqs.extend(turn.sent_seqs);
@@ -1872,6 +1898,12 @@ impl App {
 
                 let _ = self.store.save(&self.room);
 
+                // A failure in any slot blocks the next round, even if the
+                // last participant later succeeds. Let outstanding replies finish.
+                if blind && is_err {
+                    self.auto_discussion = None;
+                    self.status_notice = Some("Blind review stopped after a failed reply.".into());
+                }
                 if !self.active_turns.is_empty() {
                     return;
                 }
@@ -1881,7 +1913,7 @@ impl App {
                     self.status_notice = Some(if is_err {
                         "Discussion stopped. The last reply failed.".into()
                     } else {
-                        "Discussion stopped after the current reply.".into()
+                        "Discussion stopped after the current replies.".into()
                     });
                     return;
                 }
@@ -1909,6 +1941,9 @@ impl App {
         let Some(mut ad) = self.auto_discussion.take() else {
             return;
         };
+        if ad.blind_topic.is_some() {
+            return self.advance_blind(ad);
+        }
         if last_converged {
             ad.converged_in_round += 1;
         }
@@ -2018,6 +2053,7 @@ pub(crate) mod tests {
             false,
         );
         app.auto_discussion = Some(AutoDiscussion {
+            blind_topic: None,
             current_round: 1,
             total_rounds: 3,
             order: vec!["codex".into(), "agy".into()],
@@ -2029,6 +2065,7 @@ pub(crate) mod tests {
         app.active_turns.insert(
             "codex".into(),
             ActiveTurn {
+                blind_round: None,
                 alias: "codex".into(),
                 provider: ProviderKind::Codex,
                 text: "draft".into(),
@@ -2163,6 +2200,7 @@ pub(crate) mod tests {
             app.active_turns.insert(
                 member.alias.clone(),
                 ActiveTurn {
+                    blind_round: None,
                     alias: member.alias.clone(),
                     provider: member.provider,
                     text: String::new(),

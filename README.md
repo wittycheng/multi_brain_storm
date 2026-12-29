@@ -47,6 +47,9 @@ When you want two coding agents to debate a design or cross-check each other's w
 - **Safe read-only discussion → single-executor handoff**:
   - Rooms start in `ro` (read-only) by default. Let multiple agents debate freely, then run `/exec codex [mode] <task>` to let one agent execute alone while peers remain read-only, or `/handoff codex` to jump into the native interactive CLI and return to `mbs` with the latest summary synced back automatically.
   - Supports 4 permission levels (`ro`, `workspace`, `auto`, `yolo`) per room or per member (`/perm`), with an automatic sequential guard whenever 2+ members are writable.
+- **Blind review**:
+  - `/blind What could go wrong with this migration?` asks all members independently, waits for every answer, then sends peers’ answers for a parallel review. Use `/blind 1 <topic>` for independent answers only, or specify up to 20 total rounds. Each round requests read-only access, even in a writable room.
+  - You see replies live. Agents receive no same-round answers through MBS. The first round skips earlier unread room messages. Native session history and shared files still exist, so use fresh sessions for independent judgments. Interjections reach the next round. A failure prevents further rounds. Esc finishes the current round, and pressing it again interrupts outstanding work.
 - **Autonomous multi-round discussion**:
   - `/discuss 3 [topic]` lets agents alternate turns responding directly to each other, with automatic `[CONVERGED]` early stopping, live human interjection (just type and press Enter), and two-stage stopping. Press `Esc` once to finish the current reply without starting another speaker. Once the stopping notice appears, press `Esc` again to interrupt immediately.
 - **Live model & reasoning effort picker**:
@@ -156,6 +159,7 @@ mbs rooms | sessions | models | doctor           # Non-TUI inspection utilities
 | --- | --- |
 | `<message>` | Send to all members (or interject while `/discuss` is running) |
 | `@codex <msg>` / `@codex @agy <msg>` | Address one or multiple specific members |
+| `/blind [N] <topic>` | Independent answers followed by peer review (default 2 total rounds) |
 | `/discuss [N] [topic]` (`/d`) | Run `N` alternating agent-to-agent rounds (default `1`, stops early on `[CONVERGED]`) |
 | `/exec <alias> [ro\|workspace\|auto\|yolo] <task>` (`/run`) | Single-executor task run (defaults to `workspace`) |
 | `/handoff <alias> [mode] [note]` (`/takeover`) | Suspend `mbs`, open native interactive CLI, return to `mbs` on exit (auto-syncs latest reply for Codex/Agy) |

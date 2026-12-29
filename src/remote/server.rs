@@ -133,7 +133,7 @@ impl Live {
             _ => {
                 if cmd.starts_with('/') {
                     match cmd {
-                        "/stop" | "/sessions" | "/s" | "/discuss" | "/d" | "/auto" | "/exec"
+                        "/stop" | "/sessions" | "/s" | "/blind" | "/discuss" | "/d" | "/auto" | "/exec"
                         | "/run" | "/mode" | "/perm" | "/effort" => {}
                         "/model" => ensure!(args.len() >= 2, "use /model <alias> <model>"),
                         "/add" | "/remove" | "/rm" => {
@@ -143,7 +143,7 @@ impl Live {
                     }
                 }
                 if app.is_busy()
-                    && (matches!(cmd, "/d" | "/auto" | "/discuss" | "/exec" | "/run")
+                    && (matches!(cmd, "/blind" | "/d" | "/auto" | "/discuss" | "/exec" | "/run")
                         || (!cmd.starts_with('/') && app.auto_discussion.is_none()))
                 {
                     bail!("turn already running; wait or use /stop");
@@ -153,7 +153,7 @@ impl Live {
                 app.submit_input();
                 app.history.clear();
                 app.input.clear();
-                if (!cmd.starts_with('/') || matches!(cmd, "/exec" | "/run"))
+                if (!cmd.starts_with('/') || matches!(cmd, "/blind" | "/exec" | "/run"))
                     && app.room.messages.len() == before
                 {
                     bail!(
@@ -395,6 +395,7 @@ impl Subscription {
             active.insert(
                 alias.clone(),
                 crate::app::ActiveTurn {
+                    blind_round: turn.blind_round,
                     alias: alias.clone(),
                     provider: turn.provider,
                     text: suffix.into(),

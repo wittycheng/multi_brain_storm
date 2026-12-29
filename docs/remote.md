@@ -87,6 +87,7 @@ mbs server --agent-idle-secs 0
 | Switch rooms | `/rooms`, then arrows and Enter, or `/switch ID` |
 | Create a room | `/new` or `/new codex,review=agy@mac` |
 | Show workers | `/workers` |
+| Independent answers, then peer review | `/blind [N] <topic>` (default 2 total rounds) |
 | Ask or interject | Type a message and press Enter |
 | Start alternating rounds | `/discuss 3 topic` |
 | Finish the current discussion reply and stop | Esc or `/stop` |

@@ -26,6 +26,7 @@ pub struct TurnRequest {
 #[derive(Debug, Clone, Copy)]
 pub enum PromptContext {
     Normal,
+    Blind { topic: usize, round: usize, total: usize },
     Discuss { round: usize, total: usize },
     Exec { permission: PermissionMode },
     Handoff,
@@ -36,7 +37,11 @@ pub fn build_incremental_prompt(
     member: &Member,
     ctx: PromptContext,
 ) -> Option<(String, Vec<usize>)> {
-    let unread = room.unread_for(member);
+    let mut unread = room.unread_for(member);
+    if let PromptContext::Blind { topic, .. } = ctx {
+        // Do not feed earlier unread opinions to just some participants.
+        unread.retain(|m| m.seq >= topic);
+    }
     if unread.is_empty() {
         return None;
     }
@@ -44,6 +49,7 @@ pub fn build_incremental_prompt(
     let seqs: Vec<usize> = unread.iter().map(|m| m.seq).collect();
     let mut parts = Vec::new();
     let eff_perm = match ctx {
+        PromptContext::Blind { .. } => PermissionMode::ReadOnly,
         PromptContext::Exec { permission } => permission,
         _ => room.effective_permission(member),
     };
@@ -91,6 +97,12 @@ pub fn build_incremental_prompt(
 
     match ctx {
         PromptContext::Normal => {}
+        PromptContext::Blind { round: 1, total, .. } => parts.push(format!(
+            "[Blind round 1/{total}, read-only] Answer independently. Give your reasoning, assumptions and uncertainty. Do not consult other participants, their sessions or room logs. Do not modify files."
+        )),
+        PromptContext::Blind { round, total, .. } => parts.push(format!(
+            "[Blind review {round}/{total}, read-only] Compare the previous answers to your own. Test the strongest disagreement against evidence, identify remaining uncertainties and state any revision to your answer. Do not modify files."
+        )),
         PromptContext::Discuss { round, total } => {
             let has_peer_reply = room
                 .messages

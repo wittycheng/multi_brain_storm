@@ -19,6 +19,11 @@ def log(event):
         print(event, pid, file=out)
 
 
+def record(text):
+    with (root / f"{agent}.prompts").open("a") as out:
+        print(json.dumps(text), file=out)
+
+
 def notify(method, **params):
     emit(method=method, params=dict(threadId=session, turnId=turn, **params))
 
@@ -30,6 +35,7 @@ if agent == "agy":
     for line in sys.stdin:
         msg = json.loads(line)
         assert msg["event"] == "user" and msg["message"]["content"]
+        record(msg["message"]["content"])
         log("prompt")
         emit(event="step_update", step_update=dict(step_type="agent_response", text_delta="part"))
         while (root / "hold-agy").exists():
@@ -53,6 +59,7 @@ else:
             emit(id=num, result=dict(thread=dict(id=session)))
         elif method == "turn/start":
             assert params["threadId"] == session and params["input"][0]["text"]
+            record(params["input"][0]["text"])
             turn = str(num)
             notify("turn/completed", turn=dict(id="old", status="completed"))
             notify("item/agentMessage/delta", itemId="m", delta="part")
