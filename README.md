@@ -1,11 +1,16 @@
 # mbs — Multi-Brain Storm
 
 [![CI](https://github.com/wittycheng/multi_brain_storm/actions/workflows/ci.yml/badge.svg)](https://github.com/wittycheng/multi_brain_storm/actions/workflows/ci.yml)
+[![Release](https://github.com/wittycheng/multi_brain_storm/actions/workflows/release.yml/badge.svg)](https://github.com/wittycheng/multi_brain_storm/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A lightweight, single-binary Rust terminal TUI for **human + multi-AI collaborative discussion** with **bidirectional native session reuse** across **Codex CLI** (`codex`), **Antigravity CLI** (`agy`), **Claude Code** (`claude`), and any **Agent Client Protocol (ACP)** coding agent (`opencode`, `dsh`, `gemini`, etc.).
 
 No web server. No Node/Python runtime. No Docker. No SQLite wrapper locking your history. Just drop one ~2 MB static binary onto your laptop or remote SSH/HPC cluster inside `tmux`.
+
+<!-- Uncomment once docs/demo.gif is added:
+![mbs terminal demo](docs/demo.gif)
+-->
 
 ---
 
@@ -56,9 +61,17 @@ When you want two coding agents to debate a design or cross-check each other's w
 
 ## Installation
 
-### Prebuilt binaries (recommended)
+### One-line install (macOS & Linux x86_64)
 
-Download the latest archive for your platform from [GitHub Releases](https://github.com/wittycheng/multi_brain_storm/releases):
+```sh
+curl -fsSL https://raw.githubusercontent.com/wittycheng/multi_brain_storm/main/install.sh | sh
+```
+
+Installs to `~/.local/bin/mbs` (override via `MBS_INSTALL_DIR=...`, or pin a release via `MBS_VERSION=v0.1.0`).
+
+### Prebuilt binaries (manual download)
+
+Download an archive directly from [GitHub Releases](https://github.com/wittycheng/multi_brain_storm/releases):
 
 - `mbs-macos-arm64.tar.gz` (Apple Silicon macOS)
 - `mbs-macos-x86_64.tar.gz` (Intel macOS)
