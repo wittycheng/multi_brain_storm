@@ -4,7 +4,7 @@ use crate::model::{
     StreamEvent,
 };
 use crate::models::{discover_models_for_member, ModelOption};
-use crate::provider::{build_incremental_prompt, execute_turn, PromptContext, TurnRequest};
+use crate::provider::{build_incremental_prompt, PromptContext, TurnRequest};
 use crate::sessions::{discover_all_sessions, same_dir};
 use crate::store::RoomStore;
 use anyhow::Result;
@@ -74,6 +74,7 @@ pub enum Modal {
 
 pub struct App {
     pub store: RoomStore,
+    pub providers: crate::provider::Pool,
     pub workers: Option<crate::remote::Workers>,
     pub connected: bool,
     pub room: Room,
@@ -120,6 +121,7 @@ impl App {
     ) -> Self {
         Self {
             store,
+            providers: Default::default(),
             workers: None,
             connected: false,
             room,
@@ -1641,6 +1643,7 @@ impl App {
         let permission = perm_override.unwrap_or_else(|| self.room.effective_permission(&member));
 
         let req = TurnRequest {
+            runtime: self.providers.runtime(&self.room.id),
             alias: member.alias.clone(),
             provider: member.provider,
             cwd: member
@@ -1679,9 +1682,7 @@ impl App {
         if let Some(binding) = member.worker {
             crate::remote::dispatch(self.workers.as_ref(), binding, req, tx, cancel_rx);
         } else {
-            tokio::spawn(async move {
-                execute_turn(req, tx, cancel_rx).await;
-            });
+            tokio::spawn(self.providers.clone().run(req, tx, cancel_rx));
         }
     }
 
@@ -1781,8 +1782,10 @@ impl App {
         match ev {
             StreamEvent::SessionId { alias, session_id } => {
                 if let Some(m) = self.room.member_mut(&alias) {
-                    m.session_id = Some(session_id);
-                    let _ = self.store.save(&self.room);
+                    if m.session_id.as_ref() != Some(&session_id) {
+                        m.session_id = Some(session_id);
+                        let _ = self.store.save(&self.room);
+                    }
                 }
             }
             StreamEvent::TextDelta { alias, delta } => {

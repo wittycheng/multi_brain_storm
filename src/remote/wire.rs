@@ -52,7 +52,7 @@ pub enum Reply {
     View(Box<Frame>),
     Ack(String),
     Error(String),
-    Run { job: String, turn: TurnRequest },
+    Run { job: String, turn: Box<TurnRequest> },
     Cancel { job: String },
 }
 

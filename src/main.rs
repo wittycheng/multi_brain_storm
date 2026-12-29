@@ -138,6 +138,9 @@ enum Commands {
         /// Number of recent rooms to cache. Open and running rooms stay pinned.
         #[arg(long, default_value_t = 4)]
         cache_rooms: usize,
+        /// Seconds to retain idle read-only Codex/Agy processes. Zero uses one CLI per turn.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(0..=3600))]
+        agent_idle_secs: u64,
     },
     /// Open the local TUI against a server on this machine or an SSH host
     Connect(remote::Connect),
@@ -197,7 +200,10 @@ async fn run(cli: Cli) -> Result<()> {
 
     if let Some(cmd) = cli.command {
         match cmd {
-            Commands::Server { cache_rooms } => return remote::serve(&cwd, cache_rooms).await,
+            Commands::Server {
+                cache_rooms,
+                agent_idle_secs,
+            } => return remote::serve(&cwd, cache_rooms, agent_idle_secs).await,
             Commands::Bridge => unreachable!(),
             Commands::Connect(opts) => return remote::connect(opts, store).await,
             Commands::Remote(opts) => return remote::control(opts).await,
@@ -334,6 +340,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
                     let req = TurnRequest {
+                        runtime: None,
                         alias: "acp-test".into(),
                         provider: ProviderKind::Acp,
                         cwd: cwd.clone(),

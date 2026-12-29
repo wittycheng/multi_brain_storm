@@ -1,6 +1,6 @@
 use super::{wire::*, Worker};
 use crate::model::{PermissionMode, ProviderKind, StreamEvent, WorkerBinding};
-use crate::provider::{execute_turn, TurnRequest};
+use crate::provider::{Pool, TurnRequest};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::HashMap,
@@ -112,7 +112,7 @@ impl Workers {
                     Some(work) = rx.recv() => match work {
                         Work::Run(job, turn, slot) => {
                             jobs.insert(job.clone(), slot);
-                            wire.send(&Reply::Run { job, turn: *turn }).await?;
+                            wire.send(&Reply::Run { job, turn }).await?;
                         }
                         Work::Cancel(job) => {
                             if jobs.contains_key(&job) {
@@ -282,6 +282,7 @@ async fn maintain(host: Host, endpoint: super::Endpoint) -> Result<()> {
 // Only execute native CLIs in the explicitly offered directory. Dropping
 // the connection closes all the cancellation senders. Never replay a job.
 async fn run(host: &Host, wire: &mut Wire) -> Result<()> {
+    let providers = Pool::default();
     let mut turns: HashMap<String, oneshot::Sender<()>> = HashMap::new();
     let (out, mut events) = mpsc::channel::<(String, StreamEvent)>(128);
     let mut last_seen = tokio::time::Instant::now();
@@ -300,9 +301,10 @@ async fn run(host: &Host, wire: &mut Wire) -> Result<()> {
                         let (cancel, rx) = oneshot::channel();
                         turns.insert(job.clone(), cancel);
                         let out = out.clone();
+                        let providers = providers.clone();
                         tokio::spawn(async move {
                             let (tx, mut stream) = mpsc::unbounded_channel();
-                            tokio::spawn(execute_turn(turn, tx, rx));
+                            tokio::spawn(providers.run(*turn, tx, rx));
                             while let Some(ev) = stream.recv().await {
                                 if out.send((job.clone(), ev)).await.is_err() { break; }
                             }

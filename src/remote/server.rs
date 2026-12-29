@@ -37,6 +37,7 @@ impl Live {
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
         );
+        app.providers = hub.providers.clone();
         app.workers = Some(hub.workers.clone());
         app.dispatch_mode = mode;
         let live = Self {
@@ -238,6 +239,7 @@ impl Entry {
 struct Hub {
     rooms: Mutex<BTreeMap<String, Entry>>,
     workers: Workers,
+    providers: crate::provider::Pool,
     store: RoomStore,
     cwd: String,
     limit: usize,
@@ -454,7 +456,7 @@ async fn session(hub: Arc<Hub>, mut wire: Wire) -> Result<()> {
     }
 }
 
-pub async fn serve(cwd: &str, cache_rooms: usize) -> Result<()> {
+pub async fn serve(cwd: &str, cache_rooms: usize, idle_secs: u64) -> Result<()> {
     let dir = directory()?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -479,6 +481,7 @@ pub async fn serve(cwd: &str, cache_rooms: usize) -> Result<()> {
     let hub = Arc::new(Hub {
         rooms: Mutex::new(ids.into_iter().map(|id| (id, Entry::default())).collect()),
         workers: Workers::default(),
+        providers: crate::provider::Pool::new(idle_secs),
         store,
         limit: cache_rooms,
         cwd: cwd.to_string_lossy().into_owned(),
@@ -542,6 +545,7 @@ mod tests {
         let hub = Hub {
             rooms: Mutex::default(),
             workers: Workers::default(),
+            providers: Default::default(),
             store: RoomStore::new(dir.clone()).unwrap(),
             cwd: dir.to_string_lossy().into_owned(),
             limit: 2,

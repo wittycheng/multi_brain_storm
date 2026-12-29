@@ -43,6 +43,7 @@ def run(binary, root, count, size, trial, writer):
     seed(directory, count, size)
     mock = root / "codex"
     mock.write_text("""#!/bin/sh
+test "$1" != app-server || exit 2
 cat >/dev/null
 echo '{"type":"thread.started","thread_id":"mock"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'

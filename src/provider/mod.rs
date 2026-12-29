@@ -2,12 +2,16 @@ pub mod acp;
 pub mod agy;
 pub mod claude;
 pub mod codex;
+mod persistent;
+pub use persistent::{Pool, Runtime};
 
 use crate::model::{Member, PermissionMode, ProviderKind, Room, StreamEvent};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Runtime>,
     pub alias: String,
     pub provider: ProviderKind,
     pub cwd: String,

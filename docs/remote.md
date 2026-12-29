@@ -58,6 +58,23 @@ Each member has the form `[alias=]provider[@worker]`. For two Codex sessions you
 - Workers support Codex, Agy and Claude. ACP commands run on the server. Worker permission defaults to `ro`. To allow workspace edits, explicitly start the worker with `--max-perm workspace` and select that permission for the relevant turn. `/exec` normally requests workspace access. Use `/exec review ro Inspect the change` for a read-only worker.
 - The cap limits which native CLI permission mode mbs requests. Actual isolation depends on the CLI and its environment. Only connect workers to your own trusted server. Anyone with control of that account can send prompts and operate its agents.
 
+## Persistent agents and fallback
+
+Read-only server turns use a persistent Codex app-server over stdio or an Agy process with stream-json input and output. This applies on the server and on connected workers. The server still waits for each speaker to finish before handing a discussion to the next member. A client can leave between updates without interrupting either process.
+
+Each host retains at most eight idle agent processes for up to five minutes by default. These processes use additional memory outside the server. A process is eligible for reuse only for the same room, alias, native session, provider, directory, model and effort. The server and each worker log starts, reuse and fallback to stderr. Only attach a native session to one active writer at a time.
+
+To release agents sooner or force one CLI invocation per turn, start the server with one of these settings. The setting follows jobs to workers.
+
+```sh
+mbs server --agent-idle-secs 60
+mbs server --agent-idle-secs 0
+```
+
+- Standalone mode, writable turns, Claude and ACP keep their previous execution paths. Older workers can continue to execute one turn at a time.
+- A failed handshake or a 60-second setup timeout falls back to the one-shot CLI before sending any user input. After submission, an interrupted or failed stream becomes an error in the room. MBS never automatically repeats that request.
+- A hard stop requests a Codex turn interrupt or signals the Agy process and retires the process after at most 800 ms of grace. An idle expiry or restart also discards the live process. The next explicit turn uses the saved native session ID if available.
+
 ## Connected controls
 
 | Action | Key or command |

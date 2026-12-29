@@ -16,6 +16,7 @@ import unittest
 
 MBS = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "target/debug/mbs"
 CODEX = r"""
+test "$1" != app-server || { touch "$ROOT/probed"; exit 2; }
 cat >>"$ROOT/prompts"
 echo "$*" >>"$ROOT/codex.args"
 echo '{"type":"thread.started","thread_id":"server-session"}'
@@ -23,6 +24,7 @@ while test -f "$ROOT/pause-codex"; do sleep 0.05; done
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"server says hello"}}'
 """
 AGY = r"""
+case "$*" in *--input-format*) touch "$ROOT/probed"; exit 2 ;; esac
 pwd -P >>"$ROOT/agy.cwd"
 echo "$*" >>"$ROOT/agy.args"
 echo '{"event":"init","conversation_id":"worker-session"}'
@@ -108,6 +110,82 @@ class Remote(unittest.TestCase):
             if not view["active"] and not view["discussion"]:
                 return view["room"]
         return wait_for(idle)
+
+    def streams(self):
+        for name in ("codex", "agy"):
+            path = self.root / "bin" / name
+            path.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("stream_cli.py").read_text())
+
+    def events(self, name, kind):
+        return [line.split()[1] for line in (self.root / f"{name}.events").read_text().splitlines()
+                if line.split()[0] == kind]
+
+    def test_bidirectional(self):
+        self.streams()
+        self.worker()
+        room = self.new("codex,agy@mac")
+        self.remote("send", room, "/discuss 2 test")
+        msgs = self.done(room)["messages"]
+        self.assertEqual([m["text"] for m in msgs[1:]], ["codex done", "agy done"] * 2)
+        other = self.new("codex,agy@mac")
+        self.remote("send", other, "/discuss 1 isolated")
+        self.done(other)
+        for name, event in [("codex", "turn/start"), ("agy", "prompt")]:
+            first, second, third = self.events(name, event)
+            self.assertEqual(first, second)
+            self.assertNotEqual(second, third)
+
+    def test_interrupt_and_crash(self):
+        self.streams()
+        room = self.new()
+        pause = self.root / "pause-codex"
+        pause.touch()
+        self.remote("send", room, "one")
+        wait_for(lambda: self.show(room)["active"]["codex"]["text"] == "part")
+        self.remote("stop", room, "--now")
+        first = self.done(room)
+        self.assertTrue(first["messages"][-1]["is_error"])
+        self.assertEqual(len(self.events("codex", "turn/interrupt")), 1)
+        pause.unlink()
+        crash = self.root / "crash"
+        crash.touch()
+        self.remote("send", room, "two")
+        failed = self.done(room)["messages"][-1]
+        self.assertTrue(failed["is_error"])
+        self.assertIn("part", failed["text"])
+        self.assertEqual(len(self.events("codex", "turn/start")), 2)
+        crash.unlink()
+        self.remote("send", room, "three")
+        last = self.done(room)
+        self.assertEqual(last["messages"][-1]["text"], "codex done")
+        self.assertEqual(last["members"][0]["session_id"], first["members"][0]["session_id"])
+        self.assertEqual(len(set(self.events("codex", "thread/resume"))), 2)
+
+    def test_idle_and_model_change(self):
+        self.streams()
+        stop(self.server)
+        self.start_server("--agent-idle-secs", "1")
+        room = self.new()
+        for prompt in ["one", "two", "three"]:
+            self.remote("send", room, prompt)
+            self.done(room)
+            if prompt == "one":
+                time.sleep(1.2)
+            if prompt == "two":
+                self.remote("send", room, "/model codex other")
+        self.assertEqual(len(set(self.events("codex", "turn/start"))), 3)
+        self.assertEqual(len(self.events("codex", "thread/resume")), 2)
+
+    def test_force_oneshot(self):
+        stop(self.server)
+        self.start_server("--agent-idle-secs", "0")
+        self.worker()
+        room = self.new("codex,agy@mac")
+        self.remote("send", room, "/discuss 2 test")
+        self.assertEqual(len(self.done(room)["messages"]), 5)
+        self.assertFalse((self.root / "probed").exists())
+        self.assertEqual(len((self.root / "codex.args").read_text().splitlines()), 2)
+        self.assertIn("--resume worker-session", (self.root / "agy.args").read_text())
 
     def test_rooms(self):
         self.worker()

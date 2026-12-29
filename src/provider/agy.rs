@@ -6,11 +6,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-pub async fn run(
-    req: TurnRequest,
-    tx: mpsc::UnboundedSender<StreamEvent>,
-    mut cancel_rx: oneshot::Receiver<()>,
-) {
+pub(super) fn command(req: &TurnRequest) -> Command {
     let mut cmd = Command::new("agy");
     cmd.current_dir(&req.cwd);
 
@@ -40,6 +36,15 @@ pub async fn run(
         cmd.args(["--effort", effort]);
     }
 
+    cmd
+}
+
+pub async fn run(
+    req: TurnRequest,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let mut cmd = command(&req);
     // Attach prompt with '=' so prompts starting with '-' are never parsed as flags.
     cmd.arg(format!("-p={}", req.prompt));
 
@@ -145,7 +150,7 @@ pub async fn run(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_agy_event(
+pub(super) fn handle_agy_event(
     alias: &str,
     val: &Value,
     tx: &mpsc::UnboundedSender<StreamEvent>,
