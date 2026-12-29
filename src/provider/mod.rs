@@ -1,0 +1,209 @@
+pub mod acp;
+pub mod agy;
+pub mod claude;
+pub mod codex;
+
+use crate::model::{Member, PermissionMode, ProviderKind, Room, StreamEvent};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    pub alias: String,
+    pub provider: ProviderKind,
+    pub cwd: String,
+    pub prompt: String,
+    pub session_id: Option<String>,
+    pub permission: PermissionMode,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub acp_command: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PromptContext {
+    Normal,
+    Discuss { round: usize, total: usize },
+    Exec { permission: PermissionMode },
+    Handoff,
+}
+
+pub fn build_incremental_prompt(
+    room: &Room,
+    member: &Member,
+    ctx: PromptContext,
+) -> Option<(String, Vec<usize>)> {
+    let unread = room.unread_for(member);
+    if unread.is_empty() {
+        return None;
+    }
+
+    let seqs: Vec<usize> = unread.iter().map(|m| m.seq).collect();
+    let mut parts = Vec::new();
+    let eff_perm = match ctx {
+        PromptContext::Exec { permission } => permission,
+        _ => room.effective_permission(member),
+    };
+
+    if !member.introduced {
+        let peers: Vec<String> = room
+            .members
+            .iter()
+            .filter(|m| m.alias != member.alias)
+            .map(|m| m.alias.clone())
+            .collect();
+        let peer_desc = if peers.is_empty() {
+            "You".to_string()
+        } else {
+            format!("You, {}", peers.join(", "))
+        };
+        let mode_note = match eff_perm {
+            PermissionMode::ReadOnly => {
+                "Read-only discussion mode (do not modify files; focus on analysis and discussion)."
+            }
+            PermissionMode::Workspace => {
+                "Workspace execution mode (you may edit files and run commands within the workspace)."
+            }
+            PermissionMode::Auto | PermissionMode::Yolo => {
+                "Execution mode (you have full permission to edit files and execute commands)."
+            }
+        };
+        if member.attached_existing {
+            parts.push(format!(
+                "[Joining a collaborative discussion in {} as '{}' alongside {}. {} Your prior context in this session is preserved.]",
+                room.cwd, member.alias, peer_desc, mode_note
+            ));
+        } else {
+            parts.push(format!(
+                "[Collaborative discussion in {} as '{}' alongside {}. {} Respond concisely and directly.]",
+                room.cwd, member.alias, peer_desc, mode_note
+            ));
+        }
+    }
+
+    for msg in unread {
+        parts.push(format!("[{}]: {}", msg.sender, msg.text.trim()));
+    }
+
+    match ctx {
+        PromptContext::Normal => {}
+        PromptContext::Discuss { round, total } => {
+            if total > 1 {
+                parts.push(format!(
+                    "[Autonomous discussion round {round}/{total}]: Read the latest message(s) above and respond directly to the other participant(s) — highlight agreements, disagreements, blind spots, or concrete refinements. Keep it concise. If you fully agree and have no new substantive points to add, end your reply with [CONVERGED]."
+                ));
+            } else {
+                parts.push(
+                    "[Discussion round]: Review the latest response(s) from the other participant(s) above. Briefly highlight agreements, disagreements, or missed edge cases."
+                        .to_string(),
+                );
+            }
+        }
+        PromptContext::Exec { permission } => {
+            parts.push(format!(
+                "[Execution handoff — mode: {}]: You are now the sole executor for this task based on the discussion above. Perform the requested edits/commands directly, verify results, and summarize the changed files and outcomes clearly so the user and other participants can review.",
+                permission.as_str()
+            ));
+        }
+        PromptContext::Handoff => {
+            parts.push(
+                "[Interactive handoff from collaborative discussion]: Review the discussion above and proceed interactively with the user."
+                    .to_string(),
+            );
+        }
+    }
+
+    Some((parts.join("\n\n"), seqs))
+}
+
+pub async fn execute_turn(
+    req: TurnRequest,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+) {
+    match req.provider {
+        ProviderKind::Codex => codex::run(req, tx, cancel_rx).await,
+        ProviderKind::Agy => agy::run(req, tx, cancel_rx).await,
+        ProviderKind::Claude => claude::run(req, tx, cancel_rx).await,
+        ProviderKind::Acp => acp::run(req, tx, cancel_rx).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MessageTarget;
+
+    #[test]
+    fn incremental_sync_handles_parallel_turns_without_missing_peer_replies() {
+        let mut room = Room::new(
+            "/tmp/proj".into(),
+            vec![
+                Member::new("codex".into(), ProviderKind::Codex),
+                Member::new("agy".into(), ProviderKind::Agy),
+            ],
+            PermissionMode::ReadOnly,
+        );
+
+        let s1 = room.push_message(
+            "You".into(),
+            None,
+            "Compare A and B".into(),
+            vec![],
+            MessageTarget::All,
+            false,
+        );
+
+        let (_, c_seqs) =
+            build_incremental_prompt(&room, &room.members[0], PromptContext::Normal).unwrap();
+        let (_, a_seqs) =
+            build_incremental_prompt(&room, &room.members[1], PromptContext::Normal).unwrap();
+        assert_eq!(c_seqs, vec![s1]);
+        assert_eq!(a_seqs, vec![s1]);
+
+        let s2 = room.push_message(
+            "codex".into(),
+            Some(ProviderKind::Codex),
+            "I prefer A".into(),
+            vec![],
+            MessageTarget::All,
+            false,
+        );
+        room.member_mut("codex").unwrap().seen_seqs.extend(c_seqs);
+        room.member_mut("codex").unwrap().seen_seqs.insert(s2);
+        room.member_mut("codex").unwrap().introduced = true;
+
+        let s3 = room.push_message(
+            "agy".into(),
+            Some(ProviderKind::Agy),
+            "I prefer B".into(),
+            vec![],
+            MessageTarget::All,
+            false,
+        );
+        room.member_mut("agy").unwrap().seen_seqs.extend(a_seqs);
+        room.member_mut("agy").unwrap().seen_seqs.insert(s3);
+        room.member_mut("agy").unwrap().introduced = true;
+
+        let (c_prompt, c_next) = build_incremental_prompt(
+            &room,
+            &room.members[0],
+            PromptContext::Discuss { round: 1, total: 3 },
+        )
+        .unwrap();
+        let (a_prompt, a_next) = build_incremental_prompt(
+            &room,
+            &room.members[1],
+            PromptContext::Discuss { round: 1, total: 3 },
+        )
+        .unwrap();
+
+        assert_eq!(c_next, vec![s3]);
+        assert!(c_prompt.contains("[agy]: I prefer B"));
+        assert!(c_prompt.contains("[CONVERGED]"));
+        assert!(!c_prompt.contains("[codex]: I prefer A"));
+
+        assert_eq!(a_next, vec![s2]);
+        assert!(a_prompt.contains("[codex]: I prefer A"));
+        assert!(!a_prompt.contains("[agy]: I prefer B"));
+    }
+}

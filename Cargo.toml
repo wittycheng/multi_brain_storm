@@ -1,0 +1,34 @@
+[package]
+name = "mbs"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight terminal TUI for multi-agent collaborative discussion with native session reuse"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/wittycheng/multi_brain_storm"
+keywords = ["cli", "tui", "ai", "multi-agent", "acp"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "mbs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "6"
+futures = "0.3"
+latex-to-unicode = "0.1"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "process", "io-util", "rt-multi-thread", "sync", "time"] }
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

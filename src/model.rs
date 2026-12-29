@@ -1,0 +1,392 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Codex,
+    Agy,
+    Claude,
+    Acp,
+}
+
+impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProviderKind::Codex => "codex",
+            ProviderKind::Agy => "agy",
+            ProviderKind::Claude => "claude",
+            ProviderKind::Acp => "acp",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ProviderKind::Codex => "Codex",
+            ProviderKind::Agy => "Agy",
+            ProviderKind::Claude => "Claude",
+            ProviderKind::Acp => "ACP",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some(ProviderKind::Codex),
+            "agy" | "antigravity" => Some(ProviderKind::Agy),
+            "claude" | "claude-code" => Some(ProviderKind::Claude),
+            "acp" => Some(ProviderKind::Acp),
+            _ => None,
+        }
+    }
+
+    pub fn resume_hint(&self, session_id: &str) -> String {
+        match self {
+            ProviderKind::Codex => format!("codex resume {session_id}"),
+            ProviderKind::Agy => format!("agy -r {session_id}"),
+            ProviderKind::Claude => format!("claude --resume {session_id}"),
+            ProviderKind::Acp => format!("acp session {session_id}"),
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    #[default]
+    ReadOnly,
+    Workspace,
+    Auto,
+    Yolo,
+}
+
+impl PermissionMode {
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ro" | "read-only" | "readonly" | "plan" => Some(PermissionMode::ReadOnly),
+            "ws" | "work" | "workspace" | "workspace-write" | "edit" | "write" => {
+                Some(PermissionMode::Workspace)
+            }
+            "auto" | "full" => Some(PermissionMode::Auto),
+            "yolo" | "danger" | "bypass" => Some(PermissionMode::Yolo),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PermissionMode::ReadOnly => "ro",
+            PermissionMode::Workspace => "workspace",
+            PermissionMode::Auto => "auto",
+            PermissionMode::Yolo => "yolo",
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            PermissionMode::ReadOnly => "RO",
+            PermissionMode::Workspace => "WORK",
+            PermissionMode::Auto => "AUTO",
+            PermissionMode::Yolo => "YOLO",
+        }
+    }
+
+    pub fn is_writable(&self) -> bool {
+        !matches!(self, PermissionMode::ReadOnly)
+    }
+
+    pub fn rank(&self) -> u8 {
+        match self {
+            PermissionMode::ReadOnly => 0,
+            PermissionMode::Workspace => 1,
+            PermissionMode::Auto => 2,
+            PermissionMode::Yolo => 3,
+        }
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub alias: String,
+    pub provider: ProviderKind,
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission: Option<PermissionMode>,
+    /// Launch command for generic ACP agents (e.g. `["opencode", "acp"]` or `["dsh", "--acp"]`).
+    #[serde(default)]
+    pub acp_command: Option<Vec<String>>,
+    #[serde(default)]
+    pub seen_seqs: BTreeSet<usize>,
+    #[serde(default)]
+    pub introduced: bool,
+    #[serde(default)]
+    pub attached_existing: bool,
+}
+
+impl Member {
+    pub fn new(alias: String, provider: ProviderKind) -> Self {
+        Self {
+            alias,
+            provider,
+            session_id: None,
+            model: None,
+            effort: None,
+            permission: None,
+            acp_command: None,
+            seen_seqs: BTreeSet::new(),
+            introduced: false,
+            attached_existing: false,
+        }
+    }
+
+    pub fn new_acp(alias: String, cmd: Vec<String>) -> Self {
+        let mut m = Self::new(alias, ProviderKind::Acp);
+        m.acp_command = Some(cmd);
+        m
+    }
+
+    pub fn model_catalog_key(&self) -> String {
+        match self.provider {
+            ProviderKind::Acp => {
+                let cmd = self
+                    .acp_command
+                    .as_ref()
+                    .map(|v| v.join(" "))
+                    .unwrap_or_default();
+                format!("acp:{cmd}")
+            }
+            other => other.as_str().to_string(),
+        }
+    }
+
+    pub fn resume_hint_full(&self) -> String {
+        match (&self.session_id, self.provider) {
+            (Some(sid), ProviderKind::Acp) => {
+                let cmd = self
+                    .acp_command
+                    .as_ref()
+                    .map(|v| v.join(" "))
+                    .unwrap_or_else(|| "acp".to_string());
+                format!("mbs --acp \"{}={cmd}\"  (session {sid})", self.alias)
+            }
+            (Some(sid), p) => p.resume_hint(sid),
+            (None, _) => "(not started yet)".to_string(),
+        }
+    }
+
+    pub fn short_session(&self) -> String {
+        match &self.session_id {
+            Some(id) if id.len() > 8 => id[..8].to_string(),
+            Some(id) => id.clone(),
+            None => "new".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum MessageTarget {
+    All,
+    Member(String),
+    Members(Vec<String>),
+    Discuss,
+    Exec {
+        alias: String,
+        permission: PermissionMode,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub seq: usize,
+    pub sender: String,
+    pub provider: Option<ProviderKind>,
+    pub text: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    pub target: MessageTarget,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Room {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// Legacy v0.1 boolean kept for backward-compatible room loading.
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub default_permission: PermissionMode,
+    pub members: Vec<Member>,
+    pub messages: Vec<Message>,
+    pub next_seq: usize,
+}
+
+impl Room {
+    pub fn new(cwd: String, members: Vec<Member>, default_permission: PermissionMode) -> Self {
+        let now = Utc::now();
+        let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+        Self {
+            id,
+            title: "New Discussion".to_string(),
+            cwd,
+            created_at: now,
+            updated_at: now,
+            read_only: !default_permission.is_writable(),
+            default_permission,
+            members,
+            messages: Vec::new(),
+            next_seq: 1,
+        }
+    }
+
+    pub fn set_default_permission(&mut self, perm: PermissionMode) {
+        self.default_permission = perm;
+        self.read_only = !perm.is_writable();
+    }
+
+    pub fn effective_permission(&self, member: &Member) -> PermissionMode {
+        member.permission.unwrap_or_else(|| {
+            if self.default_permission == PermissionMode::ReadOnly && !self.read_only {
+                PermissionMode::Workspace
+            } else {
+                self.default_permission
+            }
+        })
+    }
+
+    pub fn push_message(
+        &mut self,
+        sender: String,
+        provider: Option<ProviderKind>,
+        text: String,
+        tools: Vec<String>,
+        target: MessageTarget,
+        is_error: bool,
+    ) -> usize {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if self.title == "New Discussion" && sender == "You" && !text.trim().is_empty() {
+            let clean: String = text
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(48)
+                .collect();
+            if !clean.is_empty() {
+                self.title = clean;
+            }
+        }
+        self.updated_at = Utc::now();
+        self.messages.push(Message {
+            seq,
+            sender,
+            provider,
+            text,
+            tools,
+            target,
+            timestamp: self.updated_at,
+            is_error,
+        });
+        seq
+    }
+
+    pub fn unread_for(&self, member: &Member) -> Vec<&Message> {
+        self.messages
+            .iter()
+            .filter(|m| !m.is_error && !member.seen_seqs.contains(&m.seq))
+            .collect()
+    }
+
+    pub fn member_mut(&mut self, alias: &str) -> Option<&mut Member> {
+        self.members
+            .iter_mut()
+            .find(|m| m.alias.eq_ignore_ascii_case(alias))
+    }
+
+    pub fn member(&self, alias: &str) -> Option<&Member> {
+        self.members
+            .iter()
+            .find(|m| m.alias.eq_ignore_ascii_case(alias))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredSession {
+    pub provider: ProviderKind,
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub title: String,
+    pub updated_label: String,
+    pub sort_key: i64,
+    pub acp_command: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffRequest {
+    pub alias: String,
+    pub provider: ProviderKind,
+    pub cwd: String,
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: PermissionMode,
+    pub initial_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    SessionId {
+        alias: String,
+        session_id: String,
+    },
+    TextDelta {
+        alias: String,
+        delta: String,
+    },
+    TextReplace {
+        alias: String,
+        text: String,
+    },
+    ToolActivity {
+        alias: String,
+        summary: String,
+    },
+    Thinking {
+        alias: String,
+        summary: String,
+    },
+    Finished {
+        alias: String,
+        final_text: String,
+        session_id: Option<String>,
+        tools: Vec<String>,
+        error: Option<String>,
+    },
+}
